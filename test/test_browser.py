@@ -35,7 +35,7 @@ def _fnox(tmp_path):
 
 
 def _login(port, path="/login", **more):
-    return {"url": f"http://localhost:{port}{path}", "hosts": ["localhost"], "username": "SITE_USER",
+    return {"url": f"http://localhost:{port}{path}", "hosts": [f"localhost:{port}"], "username": "SITE_USER",
             "password": "SITE_PASS", "totp": "SITE_TOTP", **more}
 
 
@@ -295,6 +295,13 @@ def test_live_fill_picks_fields_by_structure(tmp_path):
             await b.open(f"http://127.0.0.1:{port}/login")
             with pytest.raises(br.BrowserAccessError, match="login hosts"):
                 await b.fill_login("local")  # same form, another site: credentials aren't typed there
+            other, other_port = await _site({})
+            try:
+                await b.open(f"http://localhost:{other_port}/login")
+                with pytest.raises(br.BrowserAccessError, match=f"localhost:{other_port}.*login hosts"):
+                    await b.fill_login("local")  # same address, another port: another server
+            finally:
+                await other.cleanup()
             # Two steps: the username alone (explicitly marked), then the password alone.
             await b.open(f"http://localhost:{port}/step1")
             r = await b.fill_login("local")
@@ -468,7 +475,7 @@ def test_logins_need_approval_per_site(tmp_path, unlocked):
     req = b.request_login("gh", "open a PR")
     a = approvals.items[req["id"]]
     assert a.kind == "browser_login" and a.details == {
-        "site": "gh", "host": "github.com", "hosts": ["github.com", "*.github.com"],
+        "site": "gh", "host": "github.com:443", "hosts": ["github.com:443", "*.github.com:443"],
         "secrets": ["GH_USER", "GH_PASS", "GH_TOTP"]}
     with pytest.raises(br.BrowserAccessError):
         b._use_login("gh")  # still pending
@@ -493,7 +500,7 @@ def test_logins_need_approval_per_site(tmp_path, unlocked):
         b._use_login("bank")
 
     approvals.decide(b.request_login("gh", "every day")["id"], "always")
-    assert approvals.saved_logins() == ["gh@github.com"]
+    assert approvals.saved_logins() == ["gh@github.com:443"]
     fresh = br.Browser(chrome="/bin/true", allowed=True, approvals=Approvals(allow_file=tmp_path / "allow.toml"),
                        logins=logins)
     fresh._use_login("gh")  # remembered
@@ -549,6 +556,19 @@ def test_lease_needs_approval(tmp_path):
         await b._check()
         assert 290 < b.lease_until - time.time() <= 300
     asyncio.run(main())
+
+
+def test_login_hosts_key_on_address_and_port():
+    b = br.Browser(chrome="/bin/true", logins={
+        "url": {"url": "http://localhost:8080/login", "password": "P"},
+        "https": {"url": "https://www.example.com/login", "password": "P"},
+        "hosts": {"hosts": ["app.example.com", "localhost:9000", "[::1]:9001"], "password": "P"},
+        "v6": {"url": "http://[::1]:8080/", "password": "P"}})
+    assert b._login_hosts("url") == ["localhost:8080", "*.localhost:8080"]
+    assert b._login_hosts("https") == ["example.com:443", "*.example.com:443"]
+    assert b._login_hosts("hosts") == ["app.example.com:443", "localhost:9000", "[::1]:9001"]
+    assert b._login_hosts("v6") == ["[::1]:8080"]
+    assert b._login_sites("hosts") == {"example.com", "localhost", "::1"}
 
 
 def test_gate_logic(tmp_path, unlocked):

@@ -76,6 +76,7 @@ STEALTH_FLAGS = ("--disable-blink-features=AutomationControlled", "--no-first-ru
                  "--no-default-browser-check", "--disable-features=Translate")
 # The profile's cookies use their own key, not your everyday Chrome's "Chrome Safe Storage".
 KEYCHAIN_FLAGS = ("--use-mock-keychain",) if sys.platform == "darwin" else ("--password-store=basic",)
+_DEFAULT_PORTS = {"https": 443, "http": 80}
 LOGIN_FORM_WAIT = 10.0  # seconds browser_fill_login waits for a form to fill
 MAX_FAILED_FILLS = 2      # per site per 24 h, across agents, before the human must approve a retry
 TOTP_WINDOW = 600.0       # seconds after a password fill when a lone numeric box counts as the TOTP step
@@ -145,6 +146,22 @@ def totp(seed_base32: str, at: float | None = None, digits: int = 6, period: int
     offset = digest[-1] & 0x0F
     code = (struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
     return str(code).zfill(digits)
+
+
+def _host_port(spec: str) -> tuple[str, int]:
+    """A login host ``host[:port]`` (``[v6]:port`` for IPv6) as (host, port); no port means 443."""
+    spec = spec.lower()
+    if spec.startswith("["):
+        host, _, rest = spec[1:].partition("]")
+        return host, int(rest[1:]) if rest.startswith(":") else 443
+    if spec.count(":") == 1:
+        host, _, port = spec.partition(":")
+        return host, int(port)
+    return spec, 443
+
+
+def _join_host_port(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
 class BrowserAccessError(PermissionError):
@@ -364,22 +381,27 @@ class Browser:
     # ------------------------------------------------------------------ #
 
     def _login_hosts(self, site: str) -> list[str]:
+        """Where ``site``'s credentials may be typed, as ``host:port`` patterns."""
         conf = self.logins.get(site)
         if conf is None:
             raise LookupError(f"no login configured for {site!r} (have: {sorted(self.logins)})")
         if conf.get("hosts"):
-            return [h.lower() for h in conf["hosts"]]
-        host = (urlsplit(conf["url"]).hostname or "").lower() if conf.get("url") else ""
+            return [_join_host_port(*_host_port(h)) for h in conf["hosts"]]
+        url = urlsplit(conf["url"]) if conf.get("url") else None
+        host = (url.hostname or "").lower() if url else ""
         if not host:
             raise ValueError(f"login {site!r} needs a url or hosts (where its credentials may be typed)")
+        port = url.port or _DEFAULT_PORTS.get(url.scheme, 443)
+        if ":" in host:  # an IPv6 address
+            return [_join_host_port(host, port)]
         # The url's site and its subdomains, so a saved example.com/login that redirects to
-        # www.example.com/signin still counts.
+        # www.example.com/signin still counts; on the url's port only.
         base = host[4:] if host.startswith("www.") else host
-        return [base, f"*.{base}"]
+        return [f"{base}:{port}", f"*.{base}:{port}"]
 
     def _login_sites(self, site: str) -> set[str]:
         """The registrable domains a login's session lives on (its hosts, identity providers included)."""
-        return {site_of(h.lstrip("*.")) for h in self._login_hosts(site)}
+        return {site_of(_host_port(h)[0].lstrip("*.")) for h in self._login_hosts(site)}
 
     def _login_granted(self, site: str) -> bool:
         """Allowed by host code, for this session, or "always"."""
@@ -466,9 +488,18 @@ class Browser:
         return False
 
     async def _login_host_ok(self, site: str) -> tuple[bool, str]:
+        """Whether the page is on one of the login's hosts, address and port both."""
         url = (await self._send("Page.getFrameTree"))["frameTree"]["frame"].get("url", "")  # Chrome's, not the page's
-        host = (urlsplit(url).hostname or "").lower()
-        return any(fnmatch.fnmatchcase(host, h) for h in self._login_hosts(site)), host or url
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        try:
+            port = parts.port or _DEFAULT_PORTS.get(parts.scheme)
+        except ValueError:
+            port = None
+        if not host or port is None:
+            return False, url
+        ok = any(fnmatch.fnmatchcase(host, h) and port == p for h, p in map(_host_port, self._login_hosts(site)))
+        return ok, _join_host_port(host, port)
 
     async def _on_login_host(self, site: str) -> None:
         ok, host = await self._login_host_ok(site)

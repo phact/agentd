@@ -211,6 +211,13 @@ password = "EXAMPLE_PASSWORD"
 totp = "EXAMPLE_TOTP"                   # optional
 ```
 
+Credentials are typed only where both the address and the port match one of
+the login's hosts: another server on the same address (a different port) gets
+nothing. A `hosts` entry is `host` or `host:port` (`[::1]:8080` for IPv6); no
+port means 443. Without `hosts`, the url's site and its subdomains on the url's
+port (443 for https, 80 for http when it doesn't say). An "always" approval is
+saved as `site@host:port` (the first host).
+
 ## Concurrency notes
 
 - Two clones signed in to the same site at once are two concurrent sessions on
