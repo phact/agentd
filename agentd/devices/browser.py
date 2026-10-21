@@ -33,6 +33,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
 import fcntl
 import fnmatch
 import hashlib
@@ -56,6 +57,7 @@ from urllib.parse import urlsplit
 from agentd import fnox
 from agentd import secrets as host_secrets
 from agentd.devices.browser_profile import ROOT, BaseProfile, Clone, site_of
+from agentd.sandbox.base import use_home
 from agentd.devices.browser_proxy import PolicyProxy
 
 logger = logging.getLogger(__name__)
@@ -272,6 +274,7 @@ class Browser:
     chrome: str | None = None
     fnox_cwd: str | Path | None = None    # where fnox finds the login secrets
     lease_until: float = 0.0
+    home: str | Path | None = None        # where login attempts and locks go without a profile (default ~/.agentd)
     _proc: Any = field(default=None, repr=False)
     _pipe: _Pipe | None = field(default=None, repr=False)
     _session: str | None = field(default=None, repr=False)
@@ -300,7 +303,9 @@ class Browser:
 
     @property
     def _root(self) -> Path:
-        return self.profile.root if self.profile is not None else ROOT
+        if self.profile is not None:
+            return self.profile.root
+        return use_home(self.home) / "browser" if self.home is not None else ROOT
 
     # ------------------------------------------------------------------ #
     # Lease
@@ -1110,33 +1115,40 @@ class Browser:
 # Skills
 # --------------------------------------------------------------------------- #
 
-_BROWSER: Browser | None = None
+_BROWSER: Browser | None = None   # enable_browser_skills(browser) without tools=
+_CURRENT: contextvars.ContextVar[Browser | None] = contextvars.ContextVar("agentd_browser", default=None)
 
 
-def enable_browser_skills(browser: Browser) -> None:
+def enable_browser_skills(browser: Browser, tools: Any = None) -> None:
+    """Register the browser tools for ``browser``: in ``tools`` (an
+    :class:`agentd.tool_decorator.ToolSet`, for this browser only), or by default in the global set."""
     global _BROWSER
     from agentd.egress.approvals import register_request_tool
-    from agentd.tool_decorator import tool
+    from agentd.tool_decorator import GLOBAL_TOOLS, bind
 
-    _BROWSER = browser
+    if tools is None:
+        _BROWSER = browser
+    target = tools if tools is not None else GLOBAL_TOOLS
     for func in TOOLS:
+        own = func if tools is None else bind(func, _CURRENT, browser)
         if func is request_browser:
             a = browser.approvals if not browser.allowed else None
-            register_request_tool(func, a, *([a.wait_note()] if a else []))
+            register_request_tool(own, a, *([a.wait_note()] if a else []), tools=target)
         elif func is request_login:
             a = browser.approvals if browser.logins_allowed is not True else None
-            register_request_tool(func, a, *([a.wait_note()] if a else []))
+            register_request_tool(own, a, *([a.wait_note()] if a else []), tools=target)
         elif func is request_site:
-            register_request_tool(func, browser.approvals, *([browser.approvals.wait_note()]
-                                                             if browser.approvals else []))
+            register_request_tool(own, browser.approvals, *([browser.approvals.wait_note()]
+                                                            if browser.approvals else []), tools=target)
         else:
-            tool(func)
+            target.add(own)
 
 
 def _b() -> Browser:
-    if _BROWSER is None:
+    browser = _CURRENT.get() or _BROWSER
+    if browser is None:
         raise RuntimeError("browser tools aren't enabled")
-    return _BROWSER
+    return browser
 
 
 async def _answer(r: dict) -> dict:

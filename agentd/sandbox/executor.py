@@ -27,7 +27,7 @@ from pathlib import Path, PurePosixPath
 
 from typing import Any, AsyncIterator
 
-from agentd.sandbox.base import DEFAULT_HOME
+from agentd.sandbox.base import check_share, use_home
 from agentd.sandbox.docker import DEFAULT_IMAGE
 from agentd.sandbox.krun import DEFAULT_LAUNCHER
 from agentd.sandbox.mux import MAX_FRAME
@@ -35,17 +35,18 @@ from agentd.sandbox.ports import Ports
 from agentd.sandbox.session import DEFAULT_ROOTFS, SANDBOX_USER, SandboxSession
 
 __all__ = ["SandboxExecutor", "KrunExecutor", "DockerExecutor", "default_executor", "read_only_mounts",
-           "DEFAULT_ROOTFS"]
+           "share_mounts", "DEFAULT_ROOTFS"]
 
 Mounts = "list[str | Path] | dict[str | Path, str] | None"
 
 
-def read_only_mounts(mounts) -> dict[str, Path]:
-    """Normalize ``mounts=`` to {sandbox_path: host_dir}.
+def share_mounts(mounts) -> dict[str, Path]:
+    """Normalize ``mounts=`` / ``writable_mounts=`` to {sandbox_path: host_dir}.
 
     ``["~/data", "/opt/models"]`` shares each directory at the same absolute
     path inside the sandbox; ``{"~/notes": "/home/agent/notes"}`` picks the
-    sandbox path. Host paths must be existing directories.
+    sandbox path. Host paths must be existing directories, and not ones that
+    would expose what no sandbox may see (:func:`~agentd.sandbox.base.protected_host_paths`).
     """
     if not mounts:
         return {}
@@ -60,8 +61,12 @@ def read_only_mounts(mounts) -> dict[str, Path]:
             raise ValueError(f"sandbox path for {host} must be absolute, got {target!r}")
         if target in result:
             raise ValueError(f"two mounts at sandbox path {target}")
+        check_share(host_path, target)
         result[target] = host_path
     return result
+
+
+read_only_mounts = share_mounts  # the older name
 
 
 class SandboxExecutor:
@@ -83,16 +88,25 @@ class SandboxExecutor:
         transcripts_dir: Path | str | None = None,
         sync_transcripts: bool = True,
         mounts: Mounts = None,
+        writable_mounts: Mounts = None,
         egress: Any = None,
         approvals: Any = None,
+        home: Path | str | None = None,
+        tools: Any = None,
     ):
         """``transcripts_dir``: root for harness transcript stores (default
-        ``~/.agentd/transcripts``). ``sync_transcripts``: also copy them to
+        ``<home>/transcripts``). ``sync_transcripts``: also copy them to
         each CLI's usual place (``~/.claude/projects``, ``~/.codex/sessions``).
         ``mounts``: extra host directories the sandbox can read but never
         change, as a list (each at the same path inside) or a
-        ``{host_path: sandbox_path}`` dict (see :func:`read_only_mounts`).
-        ``approvals``: what grants :meth:`serve` (default: ``egress``'s)."""
+        ``{host_path: sandbox_path}`` dict (see :func:`share_mounts`).
+        ``writable_mounts``: the same, but the sandbox can change them.
+        ``approvals``: what grants :meth:`serve` (default: ``egress``'s).
+        ``home``: where this executor keeps its state (sockets, sandbox
+        sessions, transcripts, harness records; default ``~/.agentd``, see
+        :func:`~agentd.sandbox.base.use_home`).
+        ``tools``: the host tools its sandbox may call (an
+        :class:`agentd.tool_decorator.ToolSet`; default: every ``@tool``)."""
         self.rootfs = Path(rootfs) if not colima else rootfs
         self.image = image
         self.colima = colima
@@ -101,15 +115,25 @@ class SandboxExecutor:
         self.cpus = cpus
         self.mem_mib = mem_mib
         self.extra_env = dict(env or {})
+        # None: DEFAULT_HOME, through the module defaults that derive from it.
+        self.home = use_home(home) if home is not None else None
+        if transcripts_dir is None and self.home is not None:
+            transcripts_dir = self.home / "transcripts"
         self.transcripts_dir = Path(transcripts_dir).resolve() if transcripts_dir else None
         self.sync_transcripts = sync_transcripts
-        self.read_only_mounts = read_only_mounts(mounts)
+        self.read_only_mounts = share_mounts(mounts)
+        self.writable_mounts = share_mounts(writable_mounts)
+        if tools is None:
+            from agentd.tool_decorator import GLOBAL_TOOLS
+            tools = GLOBAL_TOOLS
+        self.tools = tools
+        self.skills_dir: Path | None = None  # set by PTC's setup_skills_directory
         self.egress = egress  # agentd.egress.Egress: network access (libkrun only)
         self.approvals = approvals if approvals is not None else getattr(egress, "approvals", None)
         self.ports = Ports(lambda: self.session.sandbox if self.session else None, self.approvals,
                            lambda: self.session.tag if self.session else "")
         self._id = os.urandom(4).hex()
-        self._bridge_socket = DEFAULT_HOME / "run" / f"{self._id}-bridge.sock"
+        self._bridge_socket = use_home(self.home) / "run" / f"{self._id}-bridge.sock"
         self.session: SandboxSession | None = None
         self._boot_lock = asyncio.Lock()
         self._loop = asyncio.new_event_loop()
@@ -182,6 +206,16 @@ class SandboxExecutor:
         session, self.session = self.session, None
         if session is not None:
             await self.run(session.stop())
+
+    async def restart(self, *, mounts: Mounts = ..., writable_mounts: Mounts = ...) -> None:
+        """Stop the sandbox and change what the next one shares (``mounts`` /
+        ``writable_mounts`` as in the constructor; omitted ones stay). The
+        executor, its served ports and its tools are kept; the next use boots
+        the new sandbox."""
+        read_only = share_mounts(mounts) if mounts is not ... else self.read_only_mounts
+        writable = share_mounts(writable_mounts) if writable_mounts is not ... else self.writable_mounts
+        await self.stop_session()
+        self.read_only_mounts, self.writable_mounts = read_only, writable
 
     async def serve(self, name: str, sandbox_port: int, *, host_port: int | None = None, reason: str = "",
                     timeout: float | None = None) -> int:
@@ -294,7 +328,9 @@ class SandboxExecutor:
                     transcripts_root=self.transcripts_dir,
                     sync_transcripts=self.sync_transcripts,
                     read_only_mounts=self.read_only_mounts,
+                    writable_mounts=self.writable_mounts,
                     egress=self.egress,
+                    home=use_home(self.home),
                 )
                 await session.start()
                 self.session = session
@@ -310,10 +346,9 @@ class SandboxExecutor:
                 return str(resolved)
         raise ValueError(f"{host_path} is outside the sandbox workspace {session and session.workspace}")
 
-    @staticmethod
-    def _skills_dir() -> str | None:
-        """PTC's skills dir (set in os.environ by setup_skills_directory), if it exists."""
-        skills = os.environ.get("PTC_SKILLS_DIR")
+    def _skills_dir(self) -> str | None:
+        """PTC's skills dir for this executor (set by setup_skills_directory), if it exists."""
+        skills = str(self.skills_dir) if self.skills_dir is not None else os.environ.get("PTC_SKILLS_DIR")
         return skills if skills and Path(skills).is_dir() else None
 
     def _env(self) -> dict[str, str]:

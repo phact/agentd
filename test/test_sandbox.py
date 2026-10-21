@@ -705,6 +705,28 @@ def test_executor_mounts_option(make_executor):
         assert sorted(p.name for p in data.iterdir()) == ["model.bin"]
 
 
+def test_executor_writable_mounts_and_restart_with_other_mounts(make_executor):
+    with workdir() as notes, workdir() as data, workdir() as other, workdir() as ws:
+        notes, data, other, ws = (Path(d).resolve() for d in (notes, data, other, ws))
+        (data / "model.bin").write_text("weights")
+        with make_executor(writable_mounts={str(notes): "/home/agent/notes"}, mounts=[data]) as ex:
+            assert ex.execute_bash("echo hi > /home/agent/notes/a.txt && cat /home/agent/notes/a.txt", ws) == ("hi", 0)
+            assert (notes / "a.txt").read_text() == "hi\n", "written through to the host"
+            out, rc = ex.execute_bash(f"touch {data}/x", ws)
+            assert rc != 0 and "Read-only file system" in out
+            first = ex.session.sandbox.id
+
+            # Another sandbox with other mounts; the executor stays.
+            asyncio.run(ex.restart(writable_mounts=[other]))
+            assert ex.session is None
+            assert ex.execute_bash(f"touch {other}/b && ls /home/agent/notes {data} 2>&1 | head -2", ws)[0] \
+                .count("No such file") == 1, "notes gone, read-only data kept"
+            assert ex.session.sandbox.id != first and (other / "b").exists()
+            assert ex.execute_bash(f"cat {data}/model.bin", ws) == ("weights", 0)
+        with pytest.raises(ValueError, match="would expose"):
+            make_executor(writable_mounts=[DEFAULT_HOME / "egress"])
+
+
 def test_shares_never_expose_agentd_sockets_or_credentials(tmp_path, monkeypatch):
     """Mounting e.g. ~ read-only must not hand a sandbox agentd's sockets, CA key or host logins."""
     from agentd.sandbox import base

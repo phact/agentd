@@ -23,7 +23,7 @@ from agentd.egress.policy import (Allow, Grant, Policy, SecretRule, fnox_config_
                                   load_secret_names, make_placeholder, opaque_placeholder)
 from agentd.egress.proxy import EgressProxy
 from agentd.fnox import SecretMissing
-from agentd.sandbox.base import DEFAULT_HOME
+from agentd.sandbox.base import use_home
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +36,9 @@ CA_ENV = {
 }
 
 
+AUDIT = Path("<home>/egress/audit.jsonl")  # Egress.audit's default: under its home
+
+
 @dataclass(frozen=True)
 class Egress:
     """What a sandbox's network may reach.
@@ -46,17 +49,22 @@ class Egress:
     ``secrets``: which of fnox's secrets the sandbox gets a placeholder for and
     may ask to use (None: every secret in the fnox config; secrets with rules
     always). ``approvals``: an :class:`agentd.egress.approvals.Approvals` to
-    ask about anything else instead of refusing it."""
+    ask about anything else instead of refusing it. ``home``: where its audit
+    log goes by default (``<home>/egress/audit.jsonl``; default ``~/.agentd``);
+    ``audit=None`` keeps none."""
 
     allow: tuple[str, ...] = ()
     fnox: bool = True
     secrets: tuple[str, ...] | None = None
     fnox_profile: str | None = None
     fnox_bin: str = "fnox"
-    audit: Path | None = DEFAULT_HOME / "egress" / "audit.jsonl"
+    audit: Path | None = AUDIT
     approvals: Any = None
+    home: Path | None = None
 
     def __post_init__(self) -> None:
+        if self.audit is AUDIT:
+            object.__setattr__(self, "audit", use_home(self.home) / "egress" / "audit.jsonl")
         object.__setattr__(self, "allow", tuple(self.allow))
         if self.secrets is not None:
             object.__setattr__(self, "secrets", tuple(self.secrets))

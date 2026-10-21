@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import platform
 import re
@@ -40,6 +41,8 @@ from pathlib import Path
 from typing import Callable
 
 from agentd.sandbox.base import HERE
+
+logger = logging.getLogger(__name__)
 
 PROFILE = "agentd"
 # Defaults for a VM agentd creates; status() requires at least what sandboxes need.
@@ -461,18 +464,37 @@ def _installs() -> list[str]:
     return ([] if have else ["build_deps"]) + ["libkrunfw", "libkrun", "launcher"]
 
 
-_READY: dict[tuple, bool] = {}
+_READY: dict[tuple, float] = {}        # checked (profile, cpus, mem_mib, image) -> the VM's memory in MiB
+_RUNNING: dict[str, dict[str, int]] = {}  # profile -> sandbox id -> its memory in MiB (this process's)
 
 
 def ensure_ready(profile: str, *, cpus: int, mem_mib: int, image: str = "agents") -> None:
-    """Raise :class:`ColimaNotReady` unless the VM can run sandboxes (checked once per process)."""
+    """Raise :class:`ColimaNotReady` unless the VM can run sandboxes (checked once per process).
+
+    Logs a warning when this sandbox and the ones this process already runs in
+    the VM (:func:`track`) need more memory than the VM has."""
     key = (profile, cpus, mem_mib, image)
-    if _READY.get(key):
-        return
-    st = status(profile, cpus=cpus, mem_mib=mem_mib, image=image)
-    if not st.ready:
-        raise ColimaNotReady(st)
-    _READY[key] = True
+    if key not in _READY:
+        st = status(profile, cpus=cpus, mem_mib=mem_mib, image=image)
+        if not st.ready:
+            raise ColimaNotReady(st)
+        _READY[key] = ((st.info.get("listing") or {}).get("memory") or 0) / 2**20
+    vm_mib = _READY[key]
+    running = _RUNNING.get(profile, {})
+    need = sum(running.values()) + mem_mib + VM_OVERHEAD_MIB
+    if vm_mib and need > vm_mib:
+        logger.warning("Colima VM %r has %.1f GiB of memory; %d running sandbox(es) and this one need %.1f GiB "
+                       "(with %.1f GiB for the VM's own Linux): they may run out of memory",
+                       profile, vm_mib / 1024, len(running), need / 1024, VM_OVERHEAD_MIB / 1024)
+
+
+def track(profile: str, sandbox_id: str, mem_mib: int) -> None:
+    """Count a sandbox running in the VM (for :func:`ensure_ready`'s memory check)."""
+    _RUNNING.setdefault(profile, {})[sandbox_id] = mem_mib
+
+
+def untrack(profile: str, sandbox_id: str) -> None:
+    _RUNNING.get(profile, {}).pop(sandbox_id, None)
 
 
 class ColimaNotReady(RuntimeError):

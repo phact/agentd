@@ -100,18 +100,18 @@ class HarnessConversations:
 # So agentd records the instructions each native session was started with, and
 # a turn with different ones starts a fresh session seeded with the history.
 
-def _sessions_dir() -> Path:
-    return SESSIONS_DIR
+def _sessions_dir(home: Path | None = None) -> Path:
+    return Path(home) / "harness-sessions" if home is not None else SESSIONS_DIR
 
 
 _UNKNOWN = object()  # a session agentd didn't start (or from before this record existed)
 
 
-def session_instructions(harness_name: str, session_id: str) -> Any:
-    """The instructions ``session_id`` was started with, or ``_UNKNOWN``."""
+def session_instructions(harness_name: str, session_id: str, home: Path | None = None) -> Any:
+    """The instructions ``session_id`` was started with, or ``_UNKNOWN`` (kept under ``home``)."""
     import json
 
-    path = _sessions_dir() / harness_name / f"{session_id}.json"
+    path = _sessions_dir(home) / harness_name / f"{session_id}.json"
     if "/" in session_id or not path.is_file():
         return _UNKNOWN
     try:
@@ -120,13 +120,14 @@ def session_instructions(harness_name: str, session_id: str) -> Any:
         return _UNKNOWN
 
 
-def record_session_instructions(harness_name: str, session_id: str, instructions: str | None) -> None:
+def record_session_instructions(harness_name: str, session_id: str, instructions: str | None,
+                                home: Path | None = None) -> None:
     import json
     import os
 
     if "/" in session_id:
         return
-    d = _sessions_dir() / harness_name
+    d = _sessions_dir(home) / harness_name
     d.mkdir(parents=True, exist_ok=True)
     tmp = d / f".{session_id}.tmp"
     tmp.write_text(json.dumps({"instructions": instructions}))
@@ -187,9 +188,10 @@ async def run_turn(
 
     system, history, prompt = split_messages(messages)
     append = "\n\n".join(p for p in (system, tool_manifest) if p) or None
+    home = getattr(getattr(harness, "executor", None), "home", None)
     if session_id:
         resume = session_id
-        started_with = await asyncio.to_thread(session_instructions, harness_name, session_id)
+        started_with = await asyncio.to_thread(session_instructions, harness_name, session_id, home)
         if started_with is not _UNKNOWN and started_with != append:
             if history:
                 resume = None  # new instructions need a new session (see above)
@@ -235,7 +237,7 @@ async def run_turn(
         await asyncio.to_thread(session.sync_transcripts_out, harness_name)
     if final is not None and final.session_id and not final.is_error:
         if not resume:  # a new native session: these instructions are its system prompt for good
-            await asyncio.to_thread(record_session_instructions, harness_name, final.session_id, append)
+            await asyncio.to_thread(record_session_instructions, harness_name, final.session_id, append, home)
         reply = TEXT_SEPARATOR.join(streamed) if streaming else final.text
         conversations.record(harness_name, final.session_id, normalize(messages) + [("assistant", reply)])
 
@@ -297,7 +299,7 @@ async def _prepare_skills(executor, cwd, mcp_servers, server_cache, bridge_cache
     skills_dir = skills_override or (cwd / "skills")
     _, bridge_address, _manifest = await setup_skills_directory(
         skills_dir, mcp_servers, server_cache,
-        bridge_socket_path=executor.bridge_socket_path, bridge_cache=bridge_cache,
+        bridge_socket_path=executor.bridge_socket_path, bridge_cache=bridge_cache, executor=executor,
     )
     set_bridge_env(bridge_address)
     return (

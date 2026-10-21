@@ -65,7 +65,7 @@ The macOS arm64 and Linux x86_64/aarch64 wheels carry the `agentd-krun` launcher
 
 Both behave the same:
 
-- **One sandbox per client**, started on first use. The workspace (`cwd`) appears at the same path inside, as do the skills dir and transcript folders. Nothing else from the host is visible unless you add it with `mounts=`.
+- **One sandbox per client**, started on first use. The workspace (`cwd`) appears at the same path inside, as do the skills dir and transcript folders. Nothing else from the host is visible unless you add it with `mounts=` or `writable_mounts=`.
 - **No network.** The only way out is a few sandbox-side endpoints tunneled over the host's one connection: the MCP bridge and the model proxies. Each has a fixed host target. The only way in is a port the host [serves](#serving-a-sandbox-port), with a grant.
 - **No host environment.** Code runs as the `agent` user with an explicit environment; your keys and env vars don't leak in.
 - Files written outside the workspace (e.g. `/tmp`) disappear when the session ends.
@@ -86,7 +86,35 @@ DockerExecutor(mounts={"~/notes": "/home/agent/notes"})   # or {host_path: sandb
 
 Read-only is enforced outside the sandbox (libkrun's read-only virtiofs device; Docker `:ro` bind mounts), so even root inside can't write. Sources must be existing directories, and system paths (`/usr`, `/etc`, ...) can't be mounted over. With Docker on macOS, they must be inside a directory shared with the Docker VM.
 
-agentd refuses any share (workspace or mount) that would expose its own sockets (`~/.agentd/run`, `~/.agentd/serve`), its CA key or your Claude/Codex login files, so e.g. mounting `~` is an error rather than a leak.
+**Writable mounts:** `writable_mounts=` takes the same shapes for directories the sandbox may change (`KrunExecutor(writable_mounts={"~/notes": "/home/agent/notes"})`).
+
+agentd refuses any share (workspace or mount) that would expose its own sockets (`~/.agentd/run`, `~/.agentd/serve`), its CA key, grants, audit logs and browser profiles (in every agentd home in use, see below) or your Claude/Codex login files, so e.g. mounting `~` is an error rather than a leak. Mounts are checked when the executor is created.
+
+**Other mounts without a new executor:** `await executor.restart(mounts=..., writable_mounts=...)` stops the sandbox and changes what the next one shares (omitted ones stay). The executor, its served ports and its tools are kept; the next call boots the new sandbox.
+
+## Several setups in one process
+
+Each setup (one per user, say) gets its own executor, `Egress`, `Approvals`, `Connectors`, browser and tools, all given the same `home=`:
+
+```python
+from agentd.tool_decorator import ToolSet
+
+home = Path("~/.agentd/people/alex").expanduser()
+approvals = Approvals(webhook=..., home=home)                      # <home>/egress/allow.toml
+connectors = Connectors([calendar], approvals=approvals, home=home)  # <home>/connectors
+browser = Browser(profile=BaseProfile(key="ALEX_BROWSER_KEY", home=home), approvals=approvals)
+tools = ToolSet()
+enable_connector_skills(connectors, tools=tools)   # this setup's calendar_* tools
+enable_browser_skills(browser, tools=tools)
+enable_access_skill(approvals, tools=tools)
+executor = KrunExecutor(colima=True, home=home, tools=tools, approvals=approvals,
+                        egress=Egress(home=home, approvals=approvals))  # <home>/egress/audit.jsonl
+```
+
+- **`home=`** (default `~/.agentd`, or `AGENTD_HOME`) holds what a setup keeps: sockets (`run/`), sandbox sessions, transcripts, harness records (`responses/`, `harness-sessions/`), grants and audit logs (`egress/`, `connectors/`) and the browser profile. Rootfs images, the CA, Colima's VM and `agentd serve`'s state stay shared, as do the Claude and Codex logins on the host. Keep homes short (macOS limits socket paths to 104 bytes) and, with Colima, under `~` (the VM shares it).
+- **Protected:** every home in use is protected like `~/.agentd`: no sandbox may share its `run`, `egress`, `connectors`, `browser`, `ca` or `serve` directory.
+- **Tools:** an executor's `tools=` (a `ToolSet`) is what its sandbox gets: only those go into its `skills/lib/tools.py` and onto its bridge, and a call to any other tool is refused on the host. `enable_connector_skills`, `enable_browser_skills`, `enable_android_skills` and `enable_access_skill` take `tools=` to register one instance into a set, so two setups' `calendar_*` tools don't collide. Without `tools=`, executors use the global set (`@tool`).
+- **Two sandboxes at once** each have their own egress session and served ports; stopping one leaves the others running. In Colima, agentd warns when the sandboxes it runs plus a new one need more memory than the VM has (each `mem_mib`, plus 1.5 GiB for the VM's own Linux).
 
 ## Serving a sandbox port
 

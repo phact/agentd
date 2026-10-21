@@ -31,7 +31,7 @@ import litellm
 import litellm.utils as llm_utils
 
 from agentd.conversation_logger import create_log
-from agentd.tool_decorator import SCHEMA_REGISTRY, FUNCTION_REGISTRY
+from agentd.tool_decorator import GLOBAL_TOOLS, SCHEMA_REGISTRY, FUNCTION_REGISTRY
 
 logger = logging.getLogger(__name__)
 
@@ -1125,7 +1125,8 @@ async def setup_skills_directory(
     server_cache: dict,
     bridge_socket_path: str | Path | None = None,
     bridge_cache: dict | None = None,
-    exit_stack: AsyncExitStack | None = None
+    exit_stack: AsyncExitStack | None = None,
+    executor=None,
 ) -> tuple[dict[str, any], int | str, str]:
     """
     Setup the skills directory with tool bindings and start MCP bridge.
@@ -1149,6 +1150,9 @@ async def setup_skills_directory(
         exit_stack: If provided, MCP servers will be entered as async context
                    managers for proper cleanup. The caller is responsible for
                    closing the exit stack when done.
+        executor: The sandbox executor the skills are for: only its host tools
+                  (``executor.tools``; default: every ``@tool``) are generated and
+                  callable through the bridge, and it is told the skills dir.
 
     Returns:
         Tuple of (server_lookup dict, bridge socket path, tool_manifest)
@@ -1234,13 +1238,17 @@ async def setup_skills_directory(
 
             skill_configs.append((skill_name, server_tools, f'MCP tools from {server.name}'))
 
-    # 2) Collect @tool decorated functions
-    if SCHEMA_REGISTRY:
+    # 2) Collect host tools: the executor's set (default: @tool decorated functions).
+    # The bridge gets exactly these, so a call to any other is refused.
+    tools = getattr(executor, 'tools', None)
+    tools = tools if tools is not None else GLOBAL_TOOLS
+    bridge.local_tools = {}
+    if tools.schemas:
         local_tools = {}
-        for name, schema in SCHEMA_REGISTRY.items():
+        for name, schema in tools.schemas.items():
             local_tools[name] = schema
             all_tools[name] = schema  # Add to shared tools
-            bridge.register_local_tool(name, FUNCTION_REGISTRY[name])
+            bridge.register_local_tool(name, tools.functions[name])
 
         if local_tools:
             skill_configs.append(('local', local_tools, 'Locally registered Python tools'))
@@ -1263,7 +1271,10 @@ async def setup_skills_directory(
 
     # 5c) Tell sandbox executors where the skills dir is (they put it on the
     # sandbox's PATH and share it if it is outside the workspace)
-    os.environ['PTC_SKILLS_DIR'] = str(skills_dir)
+    if executor is not None and hasattr(executor, 'skills_dir'):
+        executor.skills_dir = Path(skills_dir).resolve()
+    else:
+        os.environ['PTC_SKILLS_DIR'] = str(skills_dir)
 
     # 6) Generate tool manifest for system prompt injection
     tool_manifest = generate_tool_manifest(all_tools, skills_dir)
@@ -1444,7 +1455,7 @@ async def _handle_ptc_call(
     server_lookup, bridge_address, tool_manifest = await setup_skills_directory(
         skills_dir, mcp_servers, server_cache,
         bridge_socket_path=bridge_socket_path,
-        bridge_cache=bridge_cache
+        bridge_cache=bridge_cache, executor=executor
     )
 
     # Set environment variables for executor
@@ -1602,7 +1613,7 @@ async def _handle_ptc_streaming(
             server_lookup, bridge_address, tool_manifest = await setup_skills_directory(
                 skills_dir, mcp_servers, server_cache,
                 bridge_socket_path=bridge_socket_path,
-                bridge_cache=bridge_cache, exit_stack=exit_stack
+                bridge_cache=bridge_cache, exit_stack=exit_stack, executor=executor
             )
 
             # Set environment variables for executor
@@ -1802,7 +1813,7 @@ async def _handle_bash_tool_call(
     server_lookup, bridge_address, tool_manifest = await setup_skills_directory(
         skills_dir, mcp_servers, server_cache,
         bridge_socket_path=bridge_socket_path,
-        bridge_cache=bridge_cache
+        bridge_cache=bridge_cache, executor=executor
     )
     set_bridge_env(bridge_address)
 
@@ -1960,7 +1971,7 @@ async def _handle_bash_tool_streaming(
             server_lookup, bridge_address, tool_manifest = await setup_skills_directory(
                 skills_dir, mcp_servers, server_cache,
                 bridge_socket_path=bridge_socket_path,
-                bridge_cache=bridge_cache, exit_stack=exit_stack
+                bridge_cache=bridge_cache, exit_stack=exit_stack, executor=executor
             )
             set_bridge_env(bridge_address)
 
@@ -2219,7 +2230,7 @@ async def _handle_ptc_responses_call(
     server_lookup, bridge_address, tool_manifest = await setup_skills_directory(
         skills_dir, mcp_servers, server_cache,
         bridge_socket_path=bridge_socket_path,
-        bridge_cache=bridge_cache
+        bridge_cache=bridge_cache, executor=executor
     )
 
     # Set environment variables for executor
@@ -2376,7 +2387,7 @@ async def _handle_ptc_responses_streaming(
             server_lookup, bridge_address, tool_manifest = await setup_skills_directory(
                 skills_dir, mcp_servers, server_cache,
                 bridge_socket_path=bridge_socket_path,
-                bridge_cache=bridge_cache, exit_stack=exit_stack
+                bridge_cache=bridge_cache, exit_stack=exit_stack, executor=executor
             )
 
             # Set environment variables for executor

@@ -72,7 +72,7 @@ def _load(client_obj, response_id: str) -> dict | None:
     record = _stored(client_obj).get(response_id)
     if record is not None:
         return record
-    path = RESPONSES_DIR / f"{response_id}.json"
+    path = _responses_dir(client_obj) / f"{response_id}.json"
     if "/" in response_id or not path.is_file():
         return None
     return json.loads(path.read_text())
@@ -109,10 +109,17 @@ def _remember(client_obj, response_id: str, harness_name: str, session_id: str |
         _latest(client_obj)[f"{harness_name}:{session_id}"] = response_id
     while len(store) > _MAX_STORED:
         store.popitem(last=False)
-    RESPONSES_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = RESPONSES_DIR / f".{response_id}.tmp"
+    directory = _responses_dir(client_obj)
+    directory.mkdir(parents=True, exist_ok=True)
+    tmp = directory / f".{response_id}.tmp"
     tmp.write_text(json.dumps(record))
-    os.replace(tmp, RESPONSES_DIR / f"{response_id}.json")
+    os.replace(tmp, directory / f"{response_id}.json")
+
+
+def _responses_dir(client_obj) -> Path:
+    """Where responses are kept: under the client's executor's home, if it has one."""
+    home = getattr(getattr(client_obj, "_agentd_executor", None), "home", None)
+    return Path(home) / "responses" if home is not None else RESPONSES_DIR
 
 
 def _new_id(prefix: str) -> str:

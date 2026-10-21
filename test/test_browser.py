@@ -594,3 +594,26 @@ def test_attempt_cap_bookkeeping(tmp_path):
         with pytest.raises(br.BrowserAccessError, match="another agent"):
             with b._fill_lock("bank"):
                 pass
+
+
+def test_two_browsers_in_their_own_tool_sets(tmp_path, unlocked):
+    from agentd.egress.approvals import Approvals
+    from agentd.tool_decorator import FUNCTION_REGISTRY, ToolSet
+
+    before = br._BROWSER, FUNCTION_REGISTRY.get("request_browser")
+    sets = {}
+    for name, hold in (("a", 5), ("b", 7)):
+        approvals = Approvals(hold=hold, allow_file=tmp_path / f"{name}.toml")
+        sets[name] = (ToolSet(), approvals)
+        br.enable_browser_skills(br.Browser(chrome="/bin/true", approvals=approvals, home=tmp_path / name),
+                                 tools=sets[name][0])
+
+    async def main():
+        for tools, approvals in sets.values():
+            approvals.hold = 0.1
+            r = await tools.functions["request_browser"](minutes=5, reason="y")
+            assert r["status"] == "pending" and list(approvals.items) == [r["id"]], "asked its own approvals"
+    asyncio.run(main())
+    assert "waits up to 5 seconds" in sets["a"][0].schemas["request_browser"]["function"]["description"]
+    assert "waits up to 7 seconds" in sets["b"][0].schemas["request_browser"]["function"]["description"]
+    assert (br._BROWSER, FUNCTION_REGISTRY.get("request_browser")) == before, "nothing global"

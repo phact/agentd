@@ -78,16 +78,21 @@ class SandboxSession:
     sync_transcripts: bool = True
     # Extra host directories shared read-only, as {sandbox_path: host_path}.
     read_only_mounts: dict[str, Path] = field(default_factory=dict)
+    # Extra host directories the sandbox may change, as {sandbox_path: host_path}.
+    writable_mounts: dict[str, Path] = field(default_factory=dict)
     # Network access through agentd's egress proxy (agentd.egress.Egress);
     # libkrun only. None: no network at all.
     egress: Any = None
+    # Where this session's sockets and sandbox state live (see agentd.sandbox.base.use_home).
+    home: Path = DEFAULT_HOME
 
     def __post_init__(self) -> None:
         if self.backend not in BACKENDS:
             raise ValueError(f"unknown sandbox backend {self.backend!r}; expected one of {BACKENDS}")
         self.workspace = Path(self.workspace).resolve()
         self.tag = os.urandom(4).hex()
-        run_dir = DEFAULT_HOME / "run"
+        self.home = Path(self.home)
+        run_dir = self.home / "run"
         self.bridge_socket_path = self.bridge_socket_path or run_dir / f"{self.tag}-bridge.sock"
         self.sandbox: Sandbox | None = None
         self._proxies: list[ModelProxy] = []
@@ -101,12 +106,13 @@ class SandboxSession:
             return self
         from agentd.harness import default_transcript_mounts
 
-        for name, mount in default_transcript_mounts(self.workspace, self.transcripts_root).items():
+        root = self.transcripts_root or (self.home / "transcripts" if self.home != DEFAULT_HOME else None)
+        for name, mount in default_transcript_mounts(self.workspace, root).items():
             self.transcripts.setdefault(name, mount)
         self.workspace.mkdir(parents=True, exist_ok=True)
         self.bridge_socket_path.parent.mkdir(parents=True, exist_ok=True)
 
-        run_dir = DEFAULT_HOME / "run"
+        run_dir = self.home / "run"
         anthropic = ModelProxy(
             run_dir / f"{self.tag}-anthropic.sock",
             self.anthropic_credentials or default_anthropic_credentials(),
@@ -128,7 +134,7 @@ class SandboxSession:
             await proxy.start()
             self._proxies.append(proxy)
 
-        mounts: dict[str, Path] = {}
+        mounts: dict[str, Path] = dict(self.writable_mounts)
         if self.skills_dir is not None and self.skills_dir.is_dir() and not self.skills_dir.is_relative_to(self.workspace):
             mounts[str(self.skills_dir)] = self.skills_dir
         for mount in self.transcripts.values():
@@ -164,6 +170,7 @@ class SandboxSession:
             cpus=self.cpus,
             mem_mib=self.mem_mib,
             user=self.user,
+            home=self.home,
         )
         if self.backend == "krun":
             sandbox: Sandbox = KrunSandbox(rootfs=self.rootfs, colima=self.colima, **egress_extra, **common)
@@ -203,7 +210,7 @@ class SandboxSession:
                 raise RuntimeError("too many model upstreams in one sandbox session")
             port = UPSTREAM_PORTS[index]
             proxy = ModelProxy(
-                DEFAULT_HOME / "run" / f"{self.tag}-upstream{index}.sock",
+                self.home / "run" / f"{self.tag}-upstream{index}.sock",
                 upstream.credentials(),
                 upstream.origin,
                 (upstream.path + "/",),

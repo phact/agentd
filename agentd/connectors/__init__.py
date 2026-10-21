@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import functools
 import importlib
 import inspect
@@ -42,7 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from agentd.sandbox.base import DEFAULT_HOME
+from agentd.sandbox.base import DEFAULT_HOME, use_home
 
 logger = logging.getLogger(__name__)
 
@@ -138,10 +139,13 @@ class Context:
 
 
 class Connectors:
-    def __init__(self, connectors: list[Connector], approvals: Any = None, root: Path | None = None):
+    def __init__(self, connectors: list[Connector], approvals: Any = None, root: Path | None = None,
+                 home: Path | str | None = None):
+        """``root``: where grants, state and the audit log are kept (default
+        ``<home>/connectors``, ``home`` defaulting to ``~/.agentd``)."""
         self.connectors = {c.name: c for c in connectors}
         self.approvals = approvals
-        self.root = Path(root or ROOT)
+        self.root = Path(root or (use_home(home) / "connectors" if home is not None else ROOT))
         self._tokens: dict[str, tuple[str, float]] = {}       # name -> (access token, expires at)
         self._flows: dict[str, asyncio.Task] = {}             # name -> consent being waited for
         self._flow_approval: dict[str, str] = {}              # name -> its consent approval
@@ -405,38 +409,51 @@ def _summary(args: dict) -> dict:
 # Skills
 # --------------------------------------------------------------------------- #
 
-_CONNECTORS: Connectors | None = None
+_CONNECTORS: Connectors | None = None   # enable_connector_skills(connectors) without tools=
+_CURRENT: contextvars.ContextVar[Connectors | None] = contextvars.ContextVar("agentd_connectors", default=None)
 
 
-def enable_connector_skills(connectors: Connectors) -> list[str]:
+def enable_connector_skills(connectors: Connectors, tools: Any = None) -> list[str]:
     """Register ``request_connector``, ``connectors_status`` and every connector's tools
-    (named ``<connector>_<tool>``) as skills for every harness. Returns the tool names."""
+    (named ``<connector>_<tool>``) as skills: in ``tools`` (an
+    :class:`agentd.tool_decorator.ToolSet`, for these connectors only), or by default in
+    the global set, for every harness. Returns the tool names."""
     global _CONNECTORS
     from agentd.egress.approvals import register_request_tool
-    from agentd.tool_decorator import tool
+    from agentd.tool_decorator import GLOBAL_TOOLS, bind
 
-    _CONNECTORS = connectors
+    if tools is None:
+        _CONNECTORS = connectors
+        own = lambda f: f  # noqa: E731
+    else:
+        own = lambda f: bind(f, _CURRENT, connectors)  # noqa: E731
+    target = tools if tools is not None else GLOBAL_TOOLS
     a = connectors.approvals
-    register_request_tool(request_connector, a, *([a.wait_note()] if a else []))
-    tool(connectors_status)
+    register_request_tool(own(request_connector), a, *([a.wait_note()] if a else []), tools=target)
+    target.add(own(connectors_status))
     names = ["request_connector", "connectors_status"]
     for c in connectors.connectors.values():
         module = connectors._module(c)
         for t in module.TOOLS:
-            tool(_bind(c.name, t, getattr(module, t), connectors.kind(c.name, t)))
+            target.add(_bind(c.name, t, getattr(module, t), connectors.kind(c.name, t), connectors))
             names.append(f"{c.name}_{t}")
     return names
 
 
-def _bind(name: str, tool_name: str, fn: Callable, kind: str) -> Callable:
-    """A skill for one tool: the module function minus its ``ctx``, policed by the manager."""
+def _connectors() -> Connectors:
+    connectors = _CURRENT.get() or _CONNECTORS
+    if connectors is None:
+        raise RuntimeError("connector tools aren't enabled")
+    return connectors
+
+
+def _bind(name: str, tool_name: str, fn: Callable, kind: str, connectors: Connectors) -> Callable:
+    """A skill for one tool: the module function minus its ``ctx``, policed by ``connectors``."""
     sig = inspect.signature(fn)
     params = list(sig.parameters.values())[1:]
 
     async def skill(**kwargs):
-        if _CONNECTORS is None:
-            raise RuntimeError("connector tools aren't enabled")
-        return await _CONNECTORS.call(name, tool_name, kwargs)
+        return await connectors.call(name, tool_name, kwargs)
 
     skill.__name__ = f"{name}_{tool_name}"
     skill.__signature__ = sig.replace(parameters=params)
@@ -456,16 +473,12 @@ async def request_connector(name: str, reason: str) -> dict:
     name: the connector's name
     reason: why the task needs it, for the human approving
     """
-    if _CONNECTORS is None:
-        raise RuntimeError("connector tools aren't enabled")
-    return await _CONNECTORS.request(name, reason)
+    return await _connectors().request(name, reason)
 
 
 def connectors_status() -> list:
     """The user's services agentd can connect to, and whether each is connected."""
-    if _CONNECTORS is None:
-        raise RuntimeError("connector tools aren't enabled")
-    return _CONNECTORS.status()
+    return _connectors().status()
 
 
 __all__ = ["Connector", "Connectors", "ConnectorError", "Context", "Native", "P2clawConnect",

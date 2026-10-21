@@ -134,3 +134,21 @@ def test_live_read_only(tmp_path):
     assert Path(shot["path"]).stat().st_size > 1000 and shot["width"] and shot["height"]
     assert phone.ui(), "the screen has elements"
     assert isinstance(phone.list_apps(), list)
+
+
+def test_two_phones_in_their_own_tool_sets(fake_adb, tmp_path):
+    from agentd.tool_decorator import FUNCTION_REGISTRY, ToolSet
+
+    adb, _ = fake_adb
+    before = an._PHONE, FUNCTION_REGISTRY.get("phone_ui")
+    mine, theirs = ToolSet(), ToolSet()
+    an.enable_android_skills(an.Android(serial="SER", workspace=tmp_path, allowed=True, adb=adb), tools=mine)
+    an.enable_android_skills(an.Android(serial="SER", workspace=tmp_path, adb=adb,
+                                        approvals=Approvals(allow_file=tmp_path / "a.toml", expire=900)), tools=theirs)
+    assert mine.functions["phone_ui"]()[0]["text"] == "Inbox"
+    with pytest.raises(an.PhoneAccessError, match="request_phone"):
+        theirs.functions["phone_ui"](), "the other phone has no lease"
+    assert "expires" not in mine.schemas["request_phone"]["function"]["description"]
+    assert "within 15 minutes expires" in theirs.schemas["request_phone"]["function"]["description"]
+    assert mine.schemas["phone_tap"]["function"]["parameters"]["properties"]["x"]["type"] == "integer"
+    assert (an._PHONE, FUNCTION_REGISTRY.get("phone_ui")) == before, "nothing global"

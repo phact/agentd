@@ -57,6 +57,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import contextvars
 import logging
 import os
 import time
@@ -66,7 +67,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from agentd import fnox
 from agentd.egress.policy import Allow, Grant, Policy, SecretRule
-from agentd.sandbox.base import DEFAULT_HOME
+from agentd.sandbox.base import DEFAULT_HOME, use_home
 
 if TYPE_CHECKING:
     from agentd.egress import EgressSession
@@ -109,14 +110,18 @@ class ServePending(PermissionError):
 
 class Approvals:
     def __init__(self, webhook: str | None = None, *, secret: str | None = None, hold: float = 25.0,
-                 expire: float = 3600.0, answer_url: str | None = None, allow_file: Path = ALLOW_FILE,
-                 on_grant_used: Callable[[dict[str, Any]], None] | None = None):
+                 expire: float = 3600.0, answer_url: str | None = None, allow_file: Path | None = None,
+                 on_grant_used: Callable[[dict[str, Any]], None] | None = None, home: Path | str | None = None):
+        """``allow_file``: where "always" grants are kept (default
+        ``<home>/egress/allow.toml``, ``home`` defaulting to ``~/.agentd``)."""
         self.webhook = webhook
         self.on_grant_used = on_grant_used
         self.secret = (secret or os.environ.get("AGENTD_WEBHOOK_SECRET") or "").encode()
         self.hold = hold
         self.expire = expire
         self.answer_url = answer_url
+        if allow_file is None:
+            allow_file = use_home(home) / "egress" / "allow.toml" if home is not None else ALLOW_FILE
         self.allow_file = Path(allow_file)
         self.items: dict[str, Approval] = {}
         self._waiters: dict[str, asyncio.Future] = {}
@@ -515,7 +520,8 @@ class Approvals:
 # The request_access skill (host-side tool)
 # --------------------------------------------------------------------------- #
 
-_ACTIVE: Approvals | None = None
+_ACTIVE: Approvals | None = None   # enable_access_skill(approvals) without tools=
+_CURRENT: contextvars.ContextVar[Approvals | None] = contextvars.ContextVar("agentd_access", default=None)
 
 
 def _duration(seconds: float) -> str:
@@ -526,30 +532,47 @@ def _duration(seconds: float) -> str:
     return f"{seconds / 3600:g} hours"
 
 
-def register_request_tool(func, approvals: Approvals | None, *notes: str) -> None:
-    """Register a request_* skill, its description saying when an undecided request expires (and ``notes``)."""
-    from agentd.tool_decorator import SCHEMA_REGISTRY, tool
+def register_request_tool(func, approvals: Approvals | None, *notes: str, tools: Any = None) -> None:
+    """Register a request_* skill in ``tools`` (default: the global set), its description saying
+    when an undecided request expires (and ``notes``)."""
+    from agentd.tool_decorator import GLOBAL_TOOLS
 
-    tool(func)
+    tools = tools if tools is not None else GLOBAL_TOOLS
+    tools.add(func)
     if approvals is not None:
-        fn = SCHEMA_REGISTRY[func.__name__]["function"]
+        fn = tools.schemas[func.__name__]["function"]
         first, _, rest = fn["description"].partition("\n")
         fn["description"] = " ".join((first, approvals.timeout_note(), *notes)) + "\n" + rest
 
 
-def enable_access_skill(approvals: Approvals) -> None:
-    """Register ``list_secrets`` / ``request_access`` / ``access_status`` as skills for agents."""
+def enable_access_skill(approvals: Approvals, tools: Any = None) -> None:
+    """Register ``list_secrets`` / ``request_access`` / ``access_status`` as skills for agents:
+    in ``tools`` (an :class:`agentd.tool_decorator.ToolSet`, for these ``approvals`` only), or by
+    default in the global set."""
     global _ACTIVE
-    from agentd.tool_decorator import tool
+    from agentd.tool_decorator import GLOBAL_TOOLS, bind
 
-    _ACTIVE = approvals
-    tool(list_secrets)
-    register_request_tool(request_access, approvals, approvals.wait_note(), approvals.hold_note())
-    tool(access_status)
+    if tools is None:
+        _ACTIVE = approvals
+        own = lambda f: f  # noqa: E731
+    else:
+        own = lambda f: bind(f, _CURRENT, approvals)  # noqa: E731
+    target = tools if tools is not None else GLOBAL_TOOLS
+    target.add(own(list_secrets))
+    register_request_tool(own(request_access), approvals, approvals.wait_note(), approvals.hold_note(),
+                          tools=target)
+    target.add(own(access_status))
+
+
+def _approvals() -> Approvals:
+    a = _CURRENT.get() or _ACTIVE
+    if a is None:
+        raise RuntimeError("approvals aren't enabled")
+    return a
 
 
 def _current_egress():
-    sessions = list(_ACTIVE._sessions.values()) if _ACTIVE is not None else []
+    sessions = list(_approvals()._sessions.values())
     return sessions[-1][0] if sessions else None
 
 
@@ -558,8 +581,6 @@ async def list_secrets() -> list:
 
     Each one is in the environment as $NAME, holding a placeholder: put it where a rule says (e.g. the Authorization header for api.github.com) and agentd swaps in the real value on the host for that rule's host, methods and paths. Anywhere else, ask first with request_access(host, reason, secret=NAME, method=..., path=...).
     """
-    if _ACTIVE is None:
-        raise RuntimeError("approvals aren't enabled")
     egress = _current_egress()
     return egress.list_secrets() if egress is not None else []
 
@@ -575,9 +596,8 @@ async def request_access(host: str, reason: str, port: int = 443, secret: str = 
     method: the HTTP method the secret is needed for (e.g. POST)
     path: the URL path the secret is needed for (e.g. /repos/me/app/pulls)
     """
-    if _ACTIVE is None:
-        raise RuntimeError("approvals aren't enabled")
-    sessions = list(_ACTIVE._sessions)
+    approvals = _approvals()
+    sessions = list(approvals._sessions)
     session = sessions[-1] if sessions else ""
     egress = _current_egress()
     if secret and egress is not None and secret not in egress.placeholders:
@@ -589,10 +609,10 @@ async def request_access(host: str, reason: str, port: int = 443, secret: str = 
         if egress is not None and not egress.loaded(secret):
             missing = await asyncio.to_thread(egress.uncached, [secret])
             unlock = (missing, egress.fill) if missing else None
-        approval = _ACTIVE.request("secret", session, details, reason, unlock=unlock)
+        approval = approvals.request("secret", session, details, reason, unlock=unlock)
     else:
-        approval = _ACTIVE.request("connect", session, {"host": host.lower(), "ip": "", "port": port}, reason)
-    return {"id": approval.id, "status": await _ACTIVE.wait(approval.id)}
+        approval = approvals.request("connect", session, {"host": host.lower(), "ip": "", "port": port}, reason)
+    return {"id": approval.id, "status": await approvals.wait(approval.id)}
 
 
 async def access_status(approval_id: str) -> dict:
@@ -600,7 +620,5 @@ async def access_status(approval_id: str) -> dict:
 
     approval_id: the id request_access returned
     """
-    if _ACTIVE is None:
-        raise RuntimeError("approvals aren't enabled")
-    a = _ACTIVE.items.get(approval_id)
+    a = _approvals().items.get(approval_id)
     return {"id": approval_id, "status": a.status if a else "unknown"}

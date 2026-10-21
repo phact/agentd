@@ -19,6 +19,7 @@ harness can look at them (Claude Code's Read, Codex's image viewer).
 """
 from __future__ import annotations
 
+import contextvars
 import os
 import re
 import shlex
@@ -223,27 +224,33 @@ def escape_text(text: str) -> str:
 # Skills
 # --------------------------------------------------------------------------- #
 
-_PHONE: Android | None = None
+_PHONE: Android | None = None   # enable_android_skills(phone) without tools=
+_CURRENT: contextvars.ContextVar[Android | None] = contextvars.ContextVar("agentd_phone", default=None)
 
 
-def enable_android_skills(phone: Android) -> None:
-    """Register the phone_* tools (host-side, behind agentd's bridge) for ``phone``."""
+def enable_android_skills(phone: Android, tools: Any = None) -> None:
+    """Register the phone_* tools (host-side, behind agentd's bridge) for ``phone``: in ``tools``
+    (an :class:`agentd.tool_decorator.ToolSet`, for this phone only), or by default in the global set."""
     global _PHONE
     from agentd.egress.approvals import register_request_tool
-    from agentd.tool_decorator import tool
+    from agentd.tool_decorator import GLOBAL_TOOLS, bind
 
-    _PHONE = phone
+    if tools is None:
+        _PHONE = phone
+    target = tools if tools is not None else GLOBAL_TOOLS
     for func in TOOLS:
+        own = func if tools is None else bind(func, _CURRENT, phone)
         if func is request_phone:
-            register_request_tool(func, phone.approvals if not phone.allowed else None)
+            register_request_tool(own, phone.approvals if not phone.allowed else None, tools=target)
         else:
-            tool(func)
+            target.add(own)
 
 
 def _phone() -> Android:
-    if _PHONE is None:
+    phone = _CURRENT.get() or _PHONE
+    if phone is None:
         raise RuntimeError("phone tools aren't enabled")
-    return _PHONE
+    return phone
 
 
 def request_phone(minutes: int, reason: str) -> dict:

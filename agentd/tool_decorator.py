@@ -1,20 +1,28 @@
 # tool_registry.py
+"""Host tools agents can call, by name, with a JSON schema each.
 
+``@tool`` adds a function to the global set (:data:`GLOBAL_TOOLS`, whose dicts
+are :data:`FUNCTION_REGISTRY` / :data:`SCHEMA_REGISTRY`), which executors use
+by default. A :class:`ToolSet` of its own (``SandboxExecutor(tools=...)``)
+keeps one executor's tools apart from another's in the same process: only
+those go into its skills and onto its bridge, and a call to anything else is
+refused on the host. The ``enable_*_skills`` functions take ``tools=`` to
+register one instance (its connectors, its browser) into such a set.
+"""
+
+import contextvars
+import functools
 import inspect
 import json
-from typing import Callable, Dict, get_type_hints
+from typing import Any, Callable, Dict, get_type_hints
 
 # 1) This dict will map each function name → (callable, schema_dict)
 FUNCTION_REGISTRY: Dict[str, Callable] = {}
 SCHEMA_REGISTRY: Dict[str, dict] = {}
 
-def tool(func: Callable) -> Callable:
-    """
-    Decorator to mark a function as a callable tool:
-      1) Inspects its signature & docstring to create a JSON-Schema dict.
-      2) Registers the function object in FUNCTION_REGISTRY.
-      3) Registers the JSON-Schema in SCHEMA_REGISTRY for use in final_tools.
-    """
+
+def schema_for(func: Callable) -> dict:
+    """The JSON schema of a tool, from its signature and docstring."""
     sig = inspect.signature(func)
     type_hints = get_type_hints(func)
     doc = func.__doc__ or ""
@@ -48,7 +56,7 @@ def tool(func: Callable) -> Callable:
         if param.default is inspect.Parameter.empty:
             required_fields.append(name)
 
-    schema = {
+    return {
         "type": "function",
         "function": {
             "name": func.__name__,
@@ -61,8 +69,67 @@ def tool(func: Callable) -> Callable:
         }
     }
 
-    # Register the function object and its schema
-    FUNCTION_REGISTRY[func.__name__] = func
-    SCHEMA_REGISTRY[func.__name__] = schema
 
-    return func
+class ToolSet:
+    """Tools by name: ``functions`` (the callables) and ``schemas`` (their JSON schemas)."""
+
+    def __init__(self, functions: Dict[str, Callable] | None = None, schemas: Dict[str, dict] | None = None):
+        self.functions = functions if functions is not None else {}
+        self.schemas = schemas if schemas is not None else {}
+
+    def add(self, func: Callable) -> Callable:
+        """Add ``func`` under its ``__name__`` (usable as a decorator)."""
+        self.functions[func.__name__] = func
+        self.schemas[func.__name__] = schema_for(func)
+        return func
+
+    tool = add
+
+    def remove(self, name: str) -> None:
+        self.functions.pop(name, None)
+        self.schemas.pop(name, None)
+
+    def __contains__(self, name: str) -> bool:
+        return name in self.functions
+
+    def __iter__(self):
+        return iter(list(self.functions))
+
+    def __len__(self) -> int:
+        return len(self.functions)
+
+
+GLOBAL_TOOLS = ToolSet(FUNCTION_REGISTRY, SCHEMA_REGISTRY)
+
+
+def tool(func: Callable) -> Callable:
+    """
+    Decorator to mark a function as a callable tool:
+      1) Inspects its signature & docstring to create a JSON-Schema dict.
+      2) Registers the function object in FUNCTION_REGISTRY.
+      3) Registers the JSON-Schema in SCHEMA_REGISTRY for use in final_tools.
+    """
+    return GLOBAL_TOOLS.add(func)
+
+
+def bind(func: Callable, var: contextvars.ContextVar, value: Any) -> Callable:
+    """``func`` (same name, signature and docstring) with ``var`` set to
+    ``value`` while it runs: how a skill written against a module-level
+    instance serves one particular instance."""
+    if inspect.iscoroutinefunction(func):
+        @functools.wraps(func)
+        async def bound(*args, **kwargs):
+            token = var.set(value)
+            try:
+                return await func(*args, **kwargs)
+            finally:
+                var.reset(token)
+    else:
+        @functools.wraps(func)
+        def bound(*args, **kwargs):
+            token = var.set(value)
+            try:
+                return func(*args, **kwargs)
+            finally:
+                var.reset(token)
+    return bound

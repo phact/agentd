@@ -47,15 +47,34 @@ _RESERVED = {"", "agentd", "bin", "boot", "dev", "etc", "lib", "lib64", "proc", 
 # agentd's runtime state (sockets, sessions, base images, CA, transcripts).
 # macOS limits AF_UNIX paths to 104 bytes, so keep it short.
 DEFAULT_HOME = Path(os.environ.get("AGENTD_HOME", Path.home() / ".agentd"))
+# Under each home: what no sandbox may see (see protected_host_paths).
+PROTECTED_IN_HOME = ("run", "ca", "serve", "browser", "egress", "connectors")
+_HOMES: set[Path] = set()  # homes other than DEFAULT_HOME used in this process
+
+
+def use_home(home: Path | str | None) -> Path:
+    """``home`` (default :data:`DEFAULT_HOME`) as a path, remembered so that
+    :func:`protected_host_paths` covers it from now on.
+
+    Executors, ``Egress``, ``Approvals``, ``Connectors`` and browser profiles
+    take ``home=``: objects given different homes keep separate sockets,
+    grants, audit logs, logins and transcripts in one process. Rootfs images,
+    the CA and Colima state stay shared. With ``KrunExecutor(colima=...)`` the
+    home must be somewhere the Colima VM shares (it shares ``~``)."""
+    path = Path(home).expanduser() if home is not None else DEFAULT_HOME
+    if path != DEFAULT_HOME:
+        _HOMES.add(path.resolve())
+    return path
 
 
 def protected_host_paths() -> list[Path]:
     """Host paths no sandbox may see. A share that is, contains or sits inside
     one of these is refused (e.g. mounting ``~`` or ``~/Library`` read-only):
 
-      * agentd's host-side sockets (MCP bridge, model proxies that add
-        credentials, the serve API), its CA key, the browser profiles (their
-        cookies) and the egress audit log and grants;
+      * in every agentd home in use (:func:`use_home`): its host-side sockets
+        (MCP bridge, model proxies that add credentials, the serve API), CA
+        key, browser profiles (their cookies), egress audit log and grants,
+        and connector grants and audit log;
       * host credentials of tools agentd works with: the Claude Code and Codex
         logins the model proxies read, and p2claw's identity key, state and
         local API socket;
@@ -64,9 +83,8 @@ def protected_host_paths() -> list[Path]:
     home = Path.home()
     data = home / "Library" / "Application Support" if sys.platform == "darwin" else \
         Path(os.environ.get("XDG_DATA_HOME") or home / ".local" / "share")
-    paths = [DEFAULT_HOME / "run", DEFAULT_HOME / "ca", DEFAULT_HOME / "serve", DEFAULT_HOME / "browser",
-             DEFAULT_HOME / "egress",
-             Path(os.environ.get("CODEX_HOME", home / ".codex")) / "auth.json",
+    paths = [h / name for h in (DEFAULT_HOME, *sorted(_HOMES)) for name in PROTECTED_IN_HOME]
+    paths += [Path(os.environ.get("CODEX_HOME", home / ".codex")) / "auth.json",
              home / ".claude" / ".credentials.json",
              data / "p2claw", Path(f"/tmp/p2claw-{os.getuid()}")]
     # p2claw's local API socket where Linux puts it (and wherever P2CLAW_AGENT_RUNTIME_DIR says).
@@ -76,6 +94,18 @@ def protected_host_paths() -> list[Path]:
             paths.append(Path(runtime))
     paths += [Path(p) for p in os.environ.get("AGENTD_PROTECTED_PATHS", "").split(os.pathsep) if p.strip()]
     return [p.expanduser().resolve() for p in paths]
+
+
+def check_share(host: Path, target: str, protected: list[Path] | None = None) -> None:
+    """Refuse sharing host directory ``host`` at sandbox path ``target``: a
+    reserved sandbox path, or a host path that would expose a protected one."""
+    top = Path(target).parts[1] if len(Path(target).parts) > 1 else ""
+    if not target.startswith("/") or top in _RESERVED:
+        raise ValueError(f"cannot mount {host} over sandbox path {target!r}")
+    for p in protected if protected is not None else protected_host_paths():
+        if host == p or p.is_relative_to(host) or host.is_relative_to(p):
+            raise ValueError(f"cannot share {host} with a sandbox: it would expose {p} "
+                             "(agentd's sockets, keys, grants or browser profiles, or host credentials)")
 
 
 @dataclass
@@ -366,13 +396,7 @@ class Sandbox:
         shares = []
         protected = protected_host_paths()
         for i, (target, host, read_only) in enumerate(sorted(entries)):
-            top = Path(target).parts[1] if len(Path(target).parts) > 1 else ""
-            if not target.startswith("/") or top in _RESERVED:
-                raise ValueError(f"cannot mount {host} over sandbox path {target!r}")
-            for p in protected:
-                if host == p or p.is_relative_to(host) or host.is_relative_to(p):
-                    raise ValueError(f"cannot share {host} with a sandbox: it would expose {p} "
-                                     "(agentd's sockets, keys or browser profiles, or host credentials)")
+            check_share(host, target, protected)
             shares.append((f"share{i}", target, host, read_only))
         return shares
 

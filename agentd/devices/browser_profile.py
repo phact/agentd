@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
-from agentd.sandbox.base import DEFAULT_HOME
+from agentd.sandbox.base import DEFAULT_HOME, use_home
 
 ROOT = DEFAULT_HOME / "browser"
 IDLE_DAYS = 14
@@ -206,15 +206,19 @@ class Clone:
 @dataclass
 class BaseProfile:
     """The long-lived profile agent sessions clone. ``key``: the fnox secret holding the encrypted disk
-    image's password (None: a plain directory, e.g. for tests or a machine you trust)."""
+    image's password (None: a plain directory, e.g. for tests or a machine you trust). ``root``: where
+    it lives (default ``<home>/browser``, ``home`` defaulting to ``~/.agentd``)."""
 
-    root: Path = ROOT
+    root: Path | None = None
     key: str | None = None
     fnox_cwd: str | Path | None = None
     idle_days: float = IDLE_DAYS
     password: Callable[[], str] | None = field(default=None, repr=False)  # overrides fnox (tests)
+    home: Path | str | None = None
 
     def __post_init__(self) -> None:
+        if self.root is None:
+            self.root = use_home(self.home) / "browser" if self.home is not None else ROOT
         self.root = Path(self.root).expanduser()
 
     @property

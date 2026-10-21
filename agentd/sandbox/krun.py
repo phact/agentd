@@ -256,6 +256,7 @@ class KrunSandbox(Sandbox):
         # Read-only check; never changes the VM (setup does, with approval).
         await asyncio.to_thread(colima.ensure_ready, self.colima, cpus=self.cpus, mem_mib=self.mem_mib,
                                 image=Path(self.rootfs).name)
+        colima.track(self.colima, self.id, self.mem_mib)
         # sandboxd, its mux and the relay, from a host dir the VM sees at the same path.
         code_dir = self.session_dir / "agentd"
         code_dir.mkdir(parents=True, exist_ok=True)
@@ -322,6 +323,10 @@ class KrunSandbox(Sandbox):
 
     async def _teardown(self) -> None:
         self._remove_markers()
+        if self.colima:
+            from agentd.sandbox import colima
+
+            colima.untrack(self.colima, self.id)
         try:
             await self._teardown_vm()
         finally:
