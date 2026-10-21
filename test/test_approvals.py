@@ -661,3 +661,12 @@ def test_grants_used_over_http2(monkeypatch, tmp_path):
             await proxy.stop()
             server.close()
     asyncio.run(main())
+
+
+def test_hand_off_decisions_carry_a_note_and_grant_nothing(tmp_path):
+    a = Approvals(allow_file=tmp_path / "allow.toml")
+    approval = a.request("browser_human", "", {"reason": "solve the puzzle", "url": "https://x.example/", "title": "X",
+                                               "tab": "abcd1234"}, "solve the puzzle")
+    a.decide(approval.id, "always", note="solved it")
+    assert approval.status == "always" and approval.note == "solved it" and approval.public()["note"] == "solved it"
+    assert not (tmp_path / "allow.toml").exists(), "a hand-off is never saved as a grant"

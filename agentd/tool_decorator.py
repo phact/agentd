@@ -14,11 +14,26 @@ import contextvars
 import functools
 import inspect
 import json
+import types
+import typing
 from typing import Any, Callable, Dict, get_type_hints
 
 # 1) This dict will map each function name → (callable, schema_dict)
 FUNCTION_REGISTRY: Dict[str, Callable] = {}
 SCHEMA_REGISTRY: Dict[str, dict] = {}
+
+
+_JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean", dict: "object"}
+
+
+def _json_type(py_type: Any) -> dict:
+    """The JSON schema of a parameter type: scalars, ``list[X]``, and ``X | None`` (as X)."""
+    args = [a for a in typing.get_args(py_type) if a is not type(None)]
+    if typing.get_origin(py_type) in (typing.Union, types.UnionType) and len(args) == 1:
+        return _json_type(args[0])
+    if py_type is list or typing.get_origin(py_type) is list:
+        return {"type": "array", "items": _json_type(args[0]) if args else {}}
+    return {"type": _JSON_TYPES.get(py_type, "string")}
 
 
 def schema_for(func: Callable) -> dict:
@@ -32,17 +47,7 @@ def schema_for(func: Callable) -> dict:
     properties = {}
     required_fields = []
     for name, param in sig.parameters.items():
-        py_type = type_hints.get(name, str)
-        if py_type is str:
-            json_type = "string"
-        elif py_type is int:
-            json_type = "integer"
-        elif py_type is float:
-            json_type = "number"
-        elif py_type is bool:
-            json_type = "boolean"
-        else:
-            json_type = "string"
+        json_type = _json_type(type_hints.get(name, str))
         # Find inline param doc from docstring if present
         param_desc = ""
         if rest:
@@ -52,7 +57,7 @@ def schema_for(func: Callable) -> dict:
                     param_desc = line.split(":", 1)[1].strip()
                     break
 
-        properties[name] = {"type": json_type, "description": param_desc}
+        properties[name] = {**json_type, "description": param_desc}
         if param.default is inspect.Parameter.empty:
             required_fields.append(name)
 

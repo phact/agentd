@@ -474,8 +474,10 @@ class Server:
             if a is not None and decision != "deny" and a.details.get("unlock") and password is not None:
                 await asyncio.to_thread(approvals.unlock, approval_id, password)  # slow: a key derivation per secret
             ttl = body.get("ttl")
+            note = body.get("note")
             a = approvals.decide(approval_id, decision, by=who, password=password,
-                                 ttl=float(ttl) if ttl is not None else None)
+                                 ttl=float(ttl) if ttl is not None else None,
+                                 note=str(note) if note is not None else None)
         except KeyError:
             raise HTTPError(404, f"no approval {approval_id}", "not_found_error") from None
         except ValueError as e:

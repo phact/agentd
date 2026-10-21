@@ -5,12 +5,17 @@ headed Chrome against a local test site (localhost stands for a site with a
 signed-in session, 127.0.0.1 for any other): the gate (pages, WebSockets),
 filling logins by structure (the agent navigates and submits), two-step and
 TOTP steps, refusals, the attempt cap, banners and focus theft, popups, tabs,
-and a persistent base profile across sessions.
+a persistent base profile across sessions; and the screen-first tools: the
+accessibility outline (menus, iframes, shadow DOM, stable refs, size), screenshots
+in click coordinates, keys, scrolling, dialogs, selects, downloads, uploads,
+history, the hand-off to a person, and the gate under point clicks.
 """
 import asyncio
 import json
 import os
+import re
 import shutil
+import sys
 import time
 from pathlib import Path
 
@@ -39,8 +44,13 @@ def _login(port, path="/login", **more):
             "password": "SITE_PASS", "totp": "SITE_TOTP", **more}
 
 
-def _ref(page, text):
-    return next(e["ref"] for e in page["elements"] if e.get("text") == text)
+def _ref(page, text, role=None):
+    """The ref of the outline line whose name is ``text`` (and role, if given)."""
+    for line in (page.get("elements") or page.get("matches") or "").splitlines():
+        m = re.match(r'\s*\[(\d+)\] (\S+) "(.*?)"', line)
+        if m and m.group(3) == text and role in (None, m.group(2)):
+            return int(m.group(1))
+    raise AssertionError(f"no {text!r} in:\n{page.get('elements') or page.get('matches')}")
 
 
 def test_totp_matches_rfc6238():
@@ -637,3 +647,445 @@ def test_two_browsers_in_their_own_tool_sets(tmp_path, unlocked):
     assert "waits up to 5 seconds" in sets["a"][0].schemas["request_browser"]["function"]["description"]
     assert "waits up to 7 seconds" in sets["b"][0].schemas["request_browser"]["function"]["description"]
     assert (br._BROWSER, FUNCTION_REGISTRY.get("request_browser")) == before, "nothing global"
+
+
+# --------------------------------------------------------------------------- #
+# The screen-first tools, reading, dialogs, downloads, uploads, hand-off
+# --------------------------------------------------------------------------- #
+
+async def _tools_site(state):
+    """Pages on 127.0.0.1 (localhost is another site: its iframes run in their own process)."""
+    from aiohttp import web
+
+    def page(title, body):
+        return web.Response(content_type="text/html",
+                            text=f"<html><head><title>{title}</title></head><body style='margin:8px'>{body}</body></html>")
+
+    async def hit(request):
+        state.setdefault("hits", []).append(request.query.get("w"))
+        return web.Response(text="ok")
+
+    async def menu(request):
+        return page("Player", (
+            "<h1>Player</h1><div id=more tabindex=0 aria-haspopup=menu style='display:inline-block;padding:8px'>More</div>"
+            "<div id=m role=menu style='display:none'><div role=menuitem onclick=\"fetch('/hit?w=next')\">Play next</div>"
+            "<div role=menuitem>Add to queue</div></div>"
+            "<div class=row style='cursor:pointer;padding:6px'><span>Song row one</span></div>"
+            "<script>more.addEventListener('mouseenter', () => m.style.display = 'block');"
+            "document.addEventListener('click', e => { if (e.target.closest('.row')) fetch('/hit?w=row'); });</script>"))
+
+    async def frames(request):
+        port = request.url.port
+        return page("Frames", f"<p>Outer</p><iframe src='http://localhost:{port}/inner' width=300 height=120 "
+                              "style='border:0;margin-left:40px'></iframe>")
+
+    async def inner(request):
+        return page("Inner", "<button onclick=\"fetch('/hit?w=inner')\" style='margin:30px'>Inner button</button>")
+
+    async def shadow(request):
+        return page("Shadow", "<div id=host></div><script>const r = host.attachShadow({mode: 'open'});"
+                              "r.innerHTML = '<button>Shadow button</button>';"
+                              "r.querySelector('button').onclick = () => fetch('/hit?w=shadow');</script>")
+
+    async def refs(request):
+        return page("Refs", "<div id=top></div><button onclick=\"fetch('/hit?w=target')\">Target</button>"
+                            "<button onclick=\"const b = document.createElement('button'); b.textContent = 'New one';"
+                            "document.getElementById('top').appendChild(b)\">Add</button>")
+
+    async def many(request):
+        return page("Many", "<nav aria-label=Pager><button>Prev</button><button>Next page</button></nav>"
+                    + "".join(f"<button>Item {i}</button>" for i in range(500)))
+
+    async def geometry(request):
+        return page("Geometry", "<div style='height:3000px'></div>"
+                    "<div id=box style='position:absolute;left:500px;top:900px;width:60px;height:60px;background:#f00'></div>"
+                    "<script>document.addEventListener('click', e => document.body.dataset.click = e.clientX + ',' + e.clientY);"
+                    "</script>")
+
+    async def keys(request):
+        return page("Keys", "<input id=a value='hello world' aria-label=First><input id=b aria-label=Second>"
+                    "<div id=modal role=dialog aria-label=Modal>Modal <button>OK</button></div>"
+                    "<script>document.addEventListener('keydown', e => { if (e.key === 'Escape') modal.remove(); });</script>")
+
+    async def scroller(request):
+        return page("Scroller", "<div id=s style='height:200px;width:300px;overflow:auto'><div style='height:3000px'>"
+                    "inner</div></div><div style='height:3000px'></div>")
+
+    async def dialogs(request):
+        return page("Dialogs", "<button onclick=\"alert('Hello there')\">Alert</button>"
+                    "<button onclick=\"document.body.dataset.p = prompt('Name?')\">Prompt</button>")
+
+    async def select(request):
+        return page("Select", "<select aria-label=Fruit onchange=\"document.body.dataset.f = this.value\">"
+                    "<option value=a>Apple</option><option value=b>Banana</option></select>")
+
+    async def files(request):
+        return page("Files", "<a href='/report'>Get the report</a>"
+                    "<input type=file id=f aria-label=Attachment onchange=\"document.body.dataset.u = this.files[0].name\">"
+                    "<button onclick='f.click()'>Choose file</button>")
+
+    async def report(request):
+        return web.Response(body=b"quarterly numbers\n", headers={"Content-Disposition": "attachment; filename=report.txt"})
+
+    async def late(request):
+        return page("Late", "<script>setTimeout(() => document.body.append('Ready now'), 1000)</script>")
+
+    async def gate(request):
+        return page("Gate", f"<a href='http://localhost:{request.url.port}/private' "
+                            "style='display:block;width:200px;height:40px'>Private place</a>")
+
+    async def private(request):
+        state["private"] = state.get("private", 0) + 1
+        return page("Private", "signed in")
+
+    async def human(request):
+        return page("Human", "<button onclick=\"fetch('/hit?w=human')\" style='width:120px;height:40px'>Press</button>"
+                             "<input id=code type=password aria-label=Code>")
+
+    app = web.Application()
+    for path, handler in (("/hit", hit), ("/menu", menu), ("/frames", frames), ("/inner", inner), ("/shadow", shadow),
+                          ("/refs", refs), ("/many", many), ("/geometry", geometry), ("/keys", keys),
+                          ("/scroller", scroller), ("/dialogs", dialogs), ("/select", select), ("/files", files),
+                          ("/report", report), ("/late", late), ("/gate", gate), ("/private", private),
+                          ("/human", human)):
+        app.router.add_get(path, handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    return runner, site._server.sockets[0].getsockname()[1]
+
+
+async def _hits(state, what, timeout=5):
+    for _ in range(int(timeout / 0.1)):
+        if what in state.get("hits", []):
+            return True
+        await asyncio.sleep(0.1)
+    return False
+
+
+def _png_pixels(data):
+    """(width, height, rows of RGB(A) bytes) of a PNG (8-bit RGB or RGBA)."""
+    import struct
+    import zlib
+
+    width, height = struct.unpack(">II", data[16:24])
+    bpp = 4 if data[25] == 6 else 3
+    idat, i = b"", 8
+    while i < len(data):
+        n, kind = struct.unpack(">I", data[i:i + 4])[0], data[i + 4:i + 8]
+        if kind == b"IDAT":
+            idat += data[i + 8:i + 8 + n]
+        i += 12 + n
+    raw, stride, rows, prev, pos = zlib.decompress(idat), width * bpp, [], bytearray(width * bpp), 0
+    for _ in range(height):
+        f, line = raw[pos], bytearray(raw[pos + 1:pos + 1 + stride])
+        pos += 1 + stride
+        for x in range(stride):
+            a, b, c = (line[x - bpp] if x >= bpp else 0), prev[x], (prev[x - bpp] if x >= bpp else 0)
+            if f == 1:
+                line[x] = (line[x] + a) & 255
+            elif f == 2:
+                line[x] = (line[x] + b) & 255
+            elif f == 3:
+                line[x] = (line[x] + (a + b) // 2) & 255
+            elif f == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[x] = (line[x] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append(line)
+        prev = line
+    return width, height, bpp, rows
+
+
+def _red_box(path):
+    """The bounding box (image pixels) of the pure red pixels in a PNG."""
+    width, height, bpp, rows = _png_pixels(Path(path).read_bytes())
+    xs, ys = [], []
+    for y, row in enumerate(rows):
+        for x in range(width):
+            r, g, b = row[x * bpp:x * bpp + 3]
+            if r > 200 and g < 60 and b < 60:
+                xs.append(x)
+                ys.append(y)
+    return (min(xs), min(ys), max(xs), max(ys)) if xs else None
+
+
+@LIVE
+def test_live_reading_menus_frames_shadow_refs_and_size(tmp_path):
+    async def main():
+        state = {}
+        runner, port = await _tools_site(state)
+        b = br.Browser(workspace=tmp_path, allowed=True)
+        base = f"http://127.0.0.1:{port}"
+        try:
+            # Menus: hidden until hovered, then listed and clickable; a div with a delegated
+            # click handler (a pointer cursor) is listed too, named by its text.
+            page = await b.open(f"{base}/menu")
+            assert "Play next" not in page["elements"] and 'heading "Player"' in page["elements"], page["elements"]
+            await b.click(_ref(page, "Song row one", "clickable"))
+            assert await _hits(state, "row")
+            page = await b.hover(ref=_ref(page, "More", "clickable"), why="open the menu")
+            assert 'menuitem "Play next"' in page["elements"] and "[" in page["elements"]
+            await b.click(_ref(page, "Play next", "menuitem"))
+            assert await _hits(state, "next")
+
+            # A cross-origin iframe (its own process): listed under its iframe with the frame,
+            # clicked by ref (offset added) and at its point.
+            page = await b.open(f"{base}/frames")
+            assert f"(frame localhost:{port})" in page["elements"], page["elements"]
+            lines = page["elements"].splitlines()
+            frame_line = next(i for i, line in enumerate(lines) if "(frame " in line)
+            assert "Inner button" in lines[frame_line + 1] and lines[frame_line + 1].startswith("  "), lines
+            ref = _ref(page, "Inner button", "button")
+            await b.click(ref)
+            assert await _hits(state, "inner")
+            state["hits"].clear()
+            x, y = await b._center(ref)
+            await b.click_at(x, y)
+            assert await _hits(state, "inner"), "a point click reaches into the iframe"
+
+            # Shadow DOM.
+            page = await b.open(f"{base}/shadow")
+            await b.click(_ref(page, "Shadow button", "button"))
+            assert await _hits(state, "shadow")
+
+            # Stable refs: same element, same number; still good after the DOM changes elsewhere.
+            page = await b.open(f"{base}/refs")
+            target, add = _ref(page, "Target"), _ref(page, "Add")
+            assert _ref(await b.snapshot(), "Target") == target
+            page = await b.click(add)
+            assert "New one" in page["elements"] and _ref(page, "Target") == target
+            await b.click(target)
+            assert await _hits(state, "target")
+            page = await b.open(f"{base}/refs")  # a navigation starts the numbering over
+            with pytest.raises(LookupError):
+                await b.click(max(target, add) + 1)
+
+            # Size: 500 buttons are cut with a hint, never silently; a section by ref; find.
+            page = await b.open(f"{base}/many")
+            assert len(page["elements"]) < 21000
+            small = await b.snapshot(max_chars=2000)
+            assert small["truncated"] is True and "browser_find" in small["hint"]
+            nav = _ref(page, "Pager", "navigation")
+            section = await b.snapshot(ref=nav)
+            assert section["elements"].splitlines()[0].startswith(f"[{nav}] navigation") and "Next page" in section["elements"]
+            assert "Item 1" not in section["elements"]
+            found = await b.find("next page button")
+            assert found["matches"].splitlines()[0].endswith('button "Next page"'), found
+            text = await b.text(offset=0, limit=50)
+            assert text["total"] > 1000 and len(text["text"]) == 50 and page["text_total"] == text["total"]
+        finally:
+            await b.close()
+            await runner.cleanup()
+    asyncio.run(main())
+
+
+@LIVE
+def test_live_screenshots_keys_and_scrolling(tmp_path):
+    async def main():
+        state = {}
+        runner, port = await _tools_site(state)
+        b = br.Browser(workspace=tmp_path, allowed=True)
+        base = f"http://127.0.0.1:{port}"
+        try:
+            # Screenshot pixels match click coordinates (scrolled, scaled, whatever the display's ratio).
+            await b.open(f"{base}/geometry")
+            await b.scroll("down", 6)
+            shot = await b.screenshot(scale=0.5, png=True)
+            v = await b._viewport()
+            assert shot["scale"] == 0.5 and abs(shot["width"] - v["w"] * 0.5) <= 1 and shot["scroll"][1] > 0
+            box = _red_box(shot["path"])
+            rect = await b._value("(() => { const r = box.getBoundingClientRect(); return [r.left, r.top]; })()")
+            assert box is not None and abs(box[0] / shot["scale"] - rect[0]) <= 2 and abs(box[1] / shot["scale"] - rect[1]) <= 2
+            cx, cy = (box[0] + box[2]) / 2 / shot["scale"], (box[1] + box[3]) / 2 / shot["scale"]
+            await b.click_at(cx, cy, why="click the red box")
+            clicked = [float(c) for c in (await b._value("document.body.dataset.click")).split(",")]
+            assert rect[0] <= clicked[0] <= rect[0] + 60 and rect[1] <= clicked[1] <= rect[1] + 60
+            zoom = await b.screenshot(region=[rect[0] - 20, rect[1] - 20, rect[0] + 80, rect[1] + 80], png=True)
+            assert zoom["scale"] > 1 and zoom["origin"] == [rect[0] - 20, rect[1] - 20]
+            zbox = _red_box(zoom["path"])
+            assert abs(zbox[0] / zoom["scale"] + zoom["origin"][0] - rect[0]) <= 2
+            with pytest.raises(ValueError, match="outside the viewport"):
+                await b.click_at(v["w"] + 10, 10)
+            jpeg = await b.screenshot()
+            assert jpeg["path"].endswith(".jpg") and Path(jpeg["path"]).read_bytes()[:2] == b"\xff\xd8"
+
+            # Keys: select-all and delete (a real cmd+a on macOS), Tab, Escape.
+            page = await b.open(f"{base}/keys")
+            await b.click(_ref(page, "First", "textbox"))
+            await b.key("cmd+a Backspace" if sys.platform == "darwin" else "ctrl+a Backspace")
+            assert await b._value("document.getElementById('a').value") == ""
+            await b.key("Tab")
+            assert await b._value("document.activeElement.id") == "b"
+            await b.type(None, "typed here")
+            assert await b._value("document.getElementById('b').value") == "typed here"
+            page = await b.key("Escape")
+            assert 'dialog "Modal"' not in page["elements"]
+
+            # Scrolling at a point scrolls the inner scroller under it, not the page.
+            await b.open(f"{base}/scroller")
+            r = await b._value("(() => { const r = s.getBoundingClientRect(); return [r.left + 100, r.top + 100]; })()")
+            page = await b.scroll("down", 3, x=r[0], y=r[1])
+            assert await b._value("s.scrollTop") > 0 and page["scroll"] == [0, 0] and page["at_end"] is False
+        finally:
+            await b.close()
+            await runner.cleanup()
+    asyncio.run(main())
+
+
+@LIVE
+def test_live_dialogs_selects_downloads_uploads_and_history(tmp_path, caplog):
+    import logging
+
+    (tmp_path / "notes.txt").write_text("hello")
+    (tmp_path.parent / "outside.txt").write_text("no")
+
+    async def main():
+        state = {}
+        runner, port = await _tools_site(state)
+        b = br.Browser(workspace=tmp_path, allowed=True)
+        base = f"http://127.0.0.1:{port}"
+        try:
+            # An alert doesn't hang the tools: the click returns it, browser_dialog answers it.
+            page = await b.open(f"{base}/dialogs")
+            started = time.monotonic()
+            r = await b.click(_ref(page, "Alert"))
+            assert r["dialog"] == {"type": "alert", "message": "Hello there", "default": ""} and time.monotonic() - started < 3
+            assert (await b.snapshot())["dialog"]["type"] == "alert", "every tool says so until it's answered"
+            r = await b.dialog(accept=True)
+            assert r["answered"]["type"] == "alert" and "dialog" not in r and r["title"] == "Dialogs"
+            r = await b.click(_ref(page, "Prompt"))
+            assert r["dialog"]["type"] == "prompt"
+            await b.dialog(accept=True, text="Ada")
+            assert await b._value("document.body.dataset.p") == "Ada"
+
+            # Selects by visible text; a miss lists the options.
+            page = await b.open(f"{base}/select")
+            fruit = _ref(page, "Fruit", "combobox")
+            r = await b.select(fruit, "banana")
+            assert r["selected"] == "Banana" and await b._value("document.body.dataset.f") == "b"
+            assert (await b.select(fruit, "cherry"))["options"] == ["Apple", "Banana"]
+
+            # Downloads land in the workspace and are reported; uploads come from it only.
+            page = await b.open(f"{base}/files")
+            r = await b.click(_ref(page, "Get the report", "link"))
+            downloads = r.get("downloads", [])
+            for _ in range(20):
+                if any(d["state"] == "completed" for d in downloads):
+                    break
+                downloads += (await b.wait(0.5)).get("downloads", [])
+            done = next(d for d in downloads if d["state"] == "completed")
+            assert done["name"] == "report.txt" and Path(done["path"]).read_text() == "quarterly numbers\n"
+            assert Path(done["path"]).parent == tmp_path / ".agentd" / "downloads"
+            page = await b.snapshot()
+            r = await b.upload(["notes.txt"], _ref(page, "Attachment"))
+            assert r["uploaded"] == ["notes.txt"] and await b._value("document.body.dataset.u") == "notes.txt"
+            for bad in ("../outside.txt", str(tmp_path.parent / "outside.txt")):
+                with pytest.raises(br.BrowserAccessError, match="isn't in the workspace"):
+                    await b.upload([bad], _ref(page, "Attachment"))
+            await b.open(f"{base}/files")
+            with pytest.raises(LookupError, match="no file chooser"):
+                await b.upload(["notes.txt"])
+            await b.click(_ref(await b.snapshot(), "Choose file"))  # the page opens its chooser
+            await b.upload(["notes.txt"])
+            assert await b._value("document.body.dataset.u") == "notes.txt"
+
+            # Back, forward, waiting for text.
+            await b.open(f"{base}/select")
+            assert (await b.back())["title"] == "Files" and (await b.forward())["title"] == "Select"
+            await b.open(f"{base}/late")
+            r = await b.wait(5, text="Ready now")
+            assert r["found"] is True
+            assert (await b.reload())["title"] == "Late"
+        finally:
+            await b.close()
+            await runner.cleanup()
+
+    with caplog.at_level(logging.INFO, logger="agentd.devices.browser"):
+        asyncio.run(main())
+
+
+@LIVE
+def test_live_hand_off_to_a_person(tmp_path, caplog):
+    import logging
+
+    async def main():
+        state = {}
+        runner, port = await _tools_site(state)
+        approvals = Approvals(allow_file=tmp_path / "allow.toml", hold=0.2)
+        b = br.Browser(workspace=tmp_path, allowed=True, approvals=approvals)
+        try:
+            page = await b.open(f"http://127.0.0.1:{port}/human", why="the puzzle page")
+            with pytest.raises(br.BrowserAccessError, match="no hand-off"):
+                await b.human_input({"type": "tap", "x": 10, "y": 10})
+            frames = b.live()
+            frame = await asyncio.wait_for(frames.__anext__(), 10)  # someone can watch any time in a lease
+            assert frame["jpeg"][:2] == b"\xff\xd8" and frame["width"] > 0 and frame["css_width"] > 0
+            assert frame["human"] is False and frame["action"]["why"] == "the puzzle page"
+
+            ask = asyncio.create_task(b.ask_human("Press the button and type the code", minutes=2))
+            for _ in range(50):
+                pending = [a for a in approvals.items.values() if a.kind == "browser_human"]
+                if pending:
+                    break
+                await asyncio.sleep(0.1)
+            a = pending[0]
+            assert a.details["reason"] == "Press the button and type the code" and a.details["title"] == "Human"
+            with pytest.raises(br.BrowserAccessError, match="a person has the browser"):
+                await b.snapshot()  # the agent is kept off meanwhile
+
+            press = await b._value("(() => { const r = document.querySelector('button').getBoundingClientRect();"
+                                   " return [r.left + r.width / 2, r.top + r.height / 2]; })()")
+            await b.human_input({"type": "tap", "x": press[0], "y": press[1]})
+            assert await _hits(state, "human")
+            code = await b._value("(() => { const r = code.getBoundingClientRect();"
+                                  " return [r.left + 10, r.top + r.height / 2]; })()")
+            await b.human_input({"type": "tap", "x": code[0], "y": code[1]})
+            await b.human_input({"type": "text", "text": "secret-typed-123"})
+            assert await b._value("code.value") == "secret-typed-123"
+            frame = await asyncio.wait_for(frames.__anext__(), 10)
+            assert frame["human"] is True
+
+            approvals.decide(a.id, "once", note="all done")
+            r = await asyncio.wait_for(ask, 5)
+            assert r["status"] == "done" and r["note"] == "all done" and r["title"] == "Human"
+            assert "secret-typed-123" not in json.dumps(r), "a password's value is never read"
+            with pytest.raises(br.BrowserAccessError, match="no hand-off"):
+                await b.human_input({"type": "tap", "x": 10, "y": 10})
+            ask = asyncio.create_task(b.ask_human("Pick one", minutes=1))
+            await asyncio.sleep(0.5)
+            approvals.decide(next(x.id for x in approvals.items.values() if x.details.get("reason") == "Pick one"), "deny")
+            assert (await asyncio.wait_for(ask, 5))["status"] == "cancelled"
+            await frames.aclose()
+            assert b._cast is None, "the screencast stops with its last watcher"
+        finally:
+            await b.close()
+            await runner.cleanup()
+
+    with caplog.at_level(logging.DEBUG, logger="agentd.devices.browser"):
+        asyncio.run(main())
+    assert "secret-typed-123" not in caplog.text and "human input (text)" in caplog.text
+
+
+@LIVE
+def test_live_gate_holds_for_point_clicks(tmp_path):
+    async def main():
+        state = {}
+        runner, port = await _tools_site(state)
+        approvals = Approvals(allow_file=tmp_path / "allow.toml", hold=0.2)
+        b = br.Browser(workspace=tmp_path, allowed=True, approvals=approvals, gated=["localhost"])
+        try:
+            page = await b.open(f"http://127.0.0.1:{port}/gate")
+            link = _ref(page, "Private place", "link")
+            x, y = await b._center(link)
+            by_ref = await b.click(link)
+            await b.open(f"http://127.0.0.1:{port}/gate")
+            by_point = await b.click_at(x, y)
+            assert state.get("private", 0) == 0, "a gated site without a grant is never reached"
+            assert by_ref["title"] != "Private" and by_point["title"] != "Private"
+            assert [a.details for a in approvals.items.values() if a.kind == "browser_site"] == [{"site": "localhost"}]
+        finally:
+            await b.close()
+            await runner.cleanup()
+    asyncio.run(main())

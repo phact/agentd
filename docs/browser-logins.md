@@ -272,10 +272,9 @@ encrypted image), `agentd/devices/browser_proxy.py` (policy proxy) and
 `agentd/devices/browser.py`. Use: `Browser(profile=BaseProfile(key="AGENTD_BROWSER_KEY"), logins=..., gated=[...])`;
 without `profile`, a throwaway profile as before.
 
-Tools: `request_browser`, `request_login`, `request_site`, `browser_open`,
-`browser_snapshot`, `browser_click`, `browser_type`, `browser_screenshot`,
-`browser_fill_login` (replaces `browser_login`), `browser_tabs`,
-`browser_new_tab`, `browser_switch_tab`, `browser_close_tab`, `browser_close`.
+Tools: `request_browser`, `request_login`, `request_site`, `browser_fill_login`
+(replaces `browser_login`), the tabs, `browser_close`, and the reading, acting
+and hand-off tools in [browser-tools.md](browser-tools.md).
 
 Found while building it, and how it's handled:
 

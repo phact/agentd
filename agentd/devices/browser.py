@@ -36,6 +36,7 @@ import contextlib
 import contextvars
 import fcntl
 import fnmatch
+import functools
 import hashlib
 import hmac
 import itertools
@@ -43,15 +44,17 @@ import json
 import logging
 import os
 import random
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, AsyncIterator, Iterator
 from urllib.parse import urlsplit
 
 from agentd import fnox
@@ -108,27 +111,227 @@ _CONSENT_JS = """(() => {
   return null;
 })()""" % json.dumps(list(CONSENT_ACCEPT))
 
-# Read the page from an isolated world: interactive elements with what a person sees.
-_SNAPSHOT_JS = r"""
+# Accessibility roles a snapshot lists: what can be acted on, and landmarks for context.
+_INTERACTIVE_ROLES = frozenset({
+    "button", "link", "textbox", "searchbox", "combobox", "listbox", "option", "checkbox", "radio", "switch",
+    "slider", "spinbutton", "menuitem", "menuitemcheckbox", "menuitemradio", "tab", "treeitem",
+    "DisclosureTriangle", "ColorWell"})
+_CONTEXT_ROLES = frozenset({"heading", "dialog", "alertdialog", "alert", "menu", "menubar", "tablist", "navigation",
+                            "main", "Iframe"})
+_QUIET_ROLES = frozenset({"", "generic", "none", "presentation", "InlineTextBox", "LineBreak", "RootWebArea",
+                          "WebArea", "StaticText", "LabelText"})
+_CHECKABLE_ROLES = frozenset({"checkbox", "radio", "switch", "menuitemcheckbox", "menuitemradio"})
+_LAYOUT_ATTRS = frozenset({"type", "tabindex", "onclick", "placeholder", "title", "aria-label"})
+
+# When the accessibility tree can't be read: interactive elements by selector, open shadow roots included.
+_FALLBACK_JS = r"""
 (() => {
-  const sel = 'a[href],button,input,select,textarea,[role=button],[role=link],[role=checkbox],[role=tab],[contenteditable=true],summary';
-  const out = [];
-  for (const el of document.querySelectorAll(sel)) {
-    const r = el.getBoundingClientRect();
-    const st = getComputedStyle(el);
-    if (r.width < 2 || r.height < 2 || st.visibility === 'hidden' || st.display === 'none') continue;
+  const sel = 'a[href],button,input,select,textarea,summary,[contenteditable=true],[role=button],[role=link],' +
+    '[role=checkbox],[role=tab],[role=menuitem],[role=option],[role=switch],[role=combobox],[role=slider],' +
+    '[role=radio],[tabindex]:not([tabindex="-1"]),[onclick],[aria-haspopup]';
+  const roles = {A: 'link', BUTTON: 'button', SELECT: 'combobox', TEXTAREA: 'textbox', SUMMARY: 'DisclosureTriangle'};
+  const info = el => {
     const type = (el.getAttribute('type') || '').toLowerCase();
-    let value = null;
-    if ((el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && type !== 'password') value = el.value || null;
-    out.push({tag: el.tagName.toLowerCase(), type: type || null, role: el.getAttribute('role'),
-              text: (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') ||
-                     el.getAttribute('title') || el.getAttribute('name') || '').trim().slice(0, 120),
-              value, password: type === 'password'});
-    if (out.length >= 150) break;
-  }
+    const role = el.getAttribute('role') || (el.tagName === 'INPUT' ? (['checkbox', 'radio'].includes(type) ? type :
+      ['button', 'submit', 'reset'].includes(type) ? 'button' : 'textbox') : roles[el.tagName] || 'clickable');
+    const value = (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && type !== 'password' ? el.value || null : null;
+    return {role, value, name: (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') ||
+            el.getAttribute('title') || el.getAttribute('name') || '').trim().slice(0, 150),
+            checked: el.checked === true, disabled: el.disabled === true};
+  };
+  const out = [];
+  const visit = root => {
+    for (const el of root.querySelectorAll('*')) {
+      if (out.length >= 500) return;
+      if (el.matches(sel)) {
+        const r = el.getBoundingClientRect(), st = getComputedStyle(el);
+        if (r.width >= 2 && r.height >= 2 && st.visibility !== 'hidden' && st.display !== 'none') out.push(%s);
+      }
+      if (el.shadowRoot) visit(el.shadowRoot);
+    }
+  };
+  visit(document);
   return out;
 })()
 """
+
+# The element that has focus, through open shadow roots.
+_ACTIVE_JS = ("(() => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) "
+              "e = e.shadowRoot.activeElement; return e; })()")
+
+# Pick a <select>'s option by value or visible text (the one synthetic event agentd sends: macOS
+# draws the native popup itself, out of reach of input events).
+_SELECT_FN = r"""function(want) {
+  if (this.tagName !== 'SELECT') return {error: 'not a <select>: click it instead (custom dropdowns open on click and list their options)'};
+  const w = String(want).trim().toLowerCase(), opts = [...this.options];
+  const i = opts.findIndex(o => o.value.toLowerCase() === w || o.text.trim().toLowerCase() === w);
+  if (i < 0) return {error: 'no option ' + JSON.stringify(want), options: opts.map(o => o.text.trim() || o.value)};
+  this.selectedIndex = i;
+  this.dispatchEvent(new Event('input', {bubbles: true}));
+  this.dispatchEvent(new Event('change', {bubbles: true}));
+  return {selected: opts[i].text.trim(), value: opts[i].value};
+}"""
+
+_VIEWPORT_JS = ("({w: innerWidth, h: innerHeight, x: scrollX, y: scrollY, dpr: devicePixelRatio, "
+                "sh: document.documentElement.scrollHeight, url: location.href, title: document.title})")
+
+# Keys by name: (key, code, windowsVirtualKeyCode, text).
+_KEYS: dict[str, tuple[str, str, int, str]] = {
+    "enter": ("Enter", "Enter", 13, "\r"), "tab": ("Tab", "Tab", 9, ""), "escape": ("Escape", "Escape", 27, ""),
+    "backspace": ("Backspace", "Backspace", 8, ""), "delete": ("Delete", "Delete", 46, ""),
+    "space": (" ", "Space", 32, " "), "arrowup": ("ArrowUp", "ArrowUp", 38, ""),
+    "arrowdown": ("ArrowDown", "ArrowDown", 40, ""), "arrowleft": ("ArrowLeft", "ArrowLeft", 37, ""),
+    "arrowright": ("ArrowRight", "ArrowRight", 39, ""), "home": ("Home", "Home", 36, ""), "end": ("End", "End", 35, ""),
+    "pageup": ("PageUp", "PageUp", 33, ""), "pagedown": ("PageDown", "PageDown", 34, ""),
+    "insert": ("Insert", "Insert", 45, ""),
+    **{f"f{i}": (f"F{i}", f"F{i}", 111 + i, "") for i in range(1, 13)},
+    **{c: (c, f"Key{c.upper()}", ord(c.upper()), c) for c in "abcdefghijklmnopqrstuvwxyz"},
+    **{d: (d, f"Digit{d}", ord(d), d) for d in "0123456789"},
+}
+_KEY_ALIASES = {"esc": "escape", "return": "enter", "del": "delete", "up": "arrowup", "down": "arrowdown",
+                "left": "arrowleft", "right": "arrowright", "pgup": "pageup", "pgdn": "pagedown", "spacebar": "space"}
+# Modifiers: (bit, key, code, windowsVirtualKeyCode); bits as CDP counts them.
+_MODIFIERS = {"alt": (1, "Alt", "AltLeft", 18), "option": (1, "Alt", "AltLeft", 18), "ctrl": (2, "Control", "ControlLeft", 17),
+              "control": (2, "Control", "ControlLeft", 17), "meta": (4, "Meta", "MetaLeft", 91),
+              "cmd": (4, "Meta", "MetaLeft", 91), "command": (4, "Meta", "MetaLeft", 91),
+              "shift": (8, "Shift", "ShiftLeft", 16)}
+# Chrome on macOS doesn't run editing shortcuts from synthetic cmd+key events; it takes them as commands.
+_MAC_COMMANDS = {("a", False): "selectAll", ("c", False): "copy", ("v", False): "paste", ("x", False): "cut",
+                 ("z", False): "undo", ("z", True): "redo"}
+_BUTTONS = {"left": 1, "right": 2, "middle": 4}
+MAX_DOWNLOAD = 200 * 1024 * 1024  # bytes; larger downloads are cancelled
+# Commands a JavaScript dialog doesn't hold up (everything else waits on the page).
+_DIALOG_SAFE = frozenset({"Page.handleJavaScriptDialog", "Page.screencastFrameAck", "Page.startScreencast",
+                          "Page.stopScreencast", "Target.getTargets", "Target.getTargetInfo", "Target.activateTarget"})
+
+
+def _modifier_bits(spec: str | None) -> int:
+    """"cmd+shift" -> CDP's modifier bits (Alt 1, Ctrl 2, Meta 4, Shift 8)."""
+    bits = 0
+    for part in filter(None, re.split(r"[+\s,]+", (spec or "").lower())):
+        if part not in _MODIFIERS:
+            raise ValueError(f"unknown modifier {part!r} (use cmd, ctrl, alt or option, shift)")
+        bits |= _MODIFIERS[part][0]
+    return bits
+
+
+def _chord(chord: str) -> tuple[list[tuple[int, str, str, int]], tuple[str, str, int, str]]:
+    """"cmd+a" -> (its modifiers, its key)."""
+    *mods, name = [chord] if chord == "+" else chord.split("+")
+    entries: dict[int, tuple[int, str, str, int]] = {}
+    for m in mods:
+        if m.lower() not in _MODIFIERS:
+            raise ValueError(f"unknown modifier {m!r} in {chord!r} (use cmd, ctrl, alt or option, shift)")
+        entries[_MODIFIERS[m.lower()][0]] = _MODIFIERS[m.lower()]
+    low = _KEY_ALIASES.get(name.lower(), name.lower())
+    if len(name) == 1 and name.isalpha() and name.isupper():  # "A": shift+a
+        entries[8] = _MODIFIERS["shift"]
+        key = _KEYS[low]
+    elif low in _KEYS:
+        key = _KEYS[low]
+    elif len(name) == 1:
+        key = (name, "", 0, name)
+    else:
+        raise ValueError(f"unknown key {name!r} in {chord!r} (e.g. Enter, Escape, Tab, ArrowDown, PageDown, F5, a)")
+    return [entries[b] for b in sorted(entries)], key
+
+
+def _jpeg_size(data: bytes) -> tuple[int, int]:
+    i = 2
+    while i + 9 < len(data):
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker in (0xC0, 0xC1, 0xC2):
+            h, w = struct.unpack(">HH", data[i + 5:i + 9])
+            return w, h
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        i += 2 + struct.unpack(">H", data[i + 2:i + 4])[0]
+    return 0, 0
+
+
+def _png_size(data: bytes) -> tuple[int, int]:
+    return struct.unpack(">II", data[16:24]) if data[:8] == b"\x89PNG\r\n\x1a\n" else (0, 0)
+
+
+def _curve(x0: float, y0: float, x1: float, y1: float) -> list[tuple[float, float]]:
+    """8-15 points from (x0, y0) to (x1, y1) along a slightly bent path, as a hand moves."""
+    n, bend = random.randint(8, 15), random.uniform(-0.1, 0.1)
+    cx, cy = (x0 + x1) / 2 - (y1 - y0) * bend, (y0 + y1) / 2 + (x1 - x0) * bend
+    return [((1 - t) ** 2 * x0 + 2 * (1 - t) * t * cx + t * t * x1, (1 - t) ** 2 * y0 + 2 * (1 - t) * t * cy + t * t * y1)
+            for t in (i / n for i in range(1, n + 1))]
+
+
+def _off_view(rect: list[float], v: dict) -> bool:
+    """Whether a rect in document coordinates is outside the viewport."""
+    x, y, w, h = rect
+    return x + w <= v["x"] or x >= v["x"] + v["w"] or y + h <= v["y"] or y >= v["y"] + v["h"]
+
+
+def _frame_label(url: str) -> str:
+    parts = urlsplit(url or "")
+    return parts.netloc or (url or "")[:60]
+
+
+def _line(e: dict) -> str:
+    parts = [f"[{e['ref']}]" if e["ref"] is not None else "-", e["role"]]
+    if e["name"]:
+        parts.append(json.dumps(e["name"], ensure_ascii=False))
+    if e.get("value"):
+        parts.append("value=" + json.dumps(e["value"], ensure_ascii=False))
+    if e["states"]:
+        parts.append("(" + ", ".join(e["states"]) + ")")
+    if e.get("holds"):
+        parts.append(f"(frame {e['holds']})")
+    if e["offscreen"]:
+        parts.append("offscreen")
+    return "  " * e["depth"] + " ".join(parts)
+
+
+def _ax_text(node: dict, by_id: dict, limit: int = 150) -> str:
+    """The text under an accessibility node (its StaticText descendants), up to ``limit`` chars."""
+    parts, stack, size = [], [node], 0
+    while stack and size < limit:
+        n = stack.pop()
+        if (n.get("role") or {}).get("value") == "StaticText":
+            text = ((n.get("name") or {}).get("value") or "").strip()
+            if text:
+                parts.append(text)
+                size += len(text) + 1
+            continue
+        stack.extend(by_id[c] for c in reversed(n.get("childIds") or []) if c in by_id)
+    return " ".join(parts)
+
+
+def _quiet(fut: asyncio.Future) -> None:
+    if not fut.cancelled():
+        fut.exception()
+
+
+class _DialogOpen(Exception):
+    """A JavaScript dialog blocks the page."""
+
+    def __init__(self, dialog: dict):
+        super().__init__("a JavaScript dialog is open")
+        self.dialog = dialog
+
+
+def _acting(fn):
+    """A browser tool: notes the agent's ``why``, answers with the open JavaScript dialog instead
+    of hanging on it, reports downloads, and scrubs secrets from the result."""
+    @functools.wraps(fn)
+    async def tool(self, *args, why: str = "", **kwargs):
+        self._note_action(fn.__name__, why)
+        try:
+            result = await fn(self, *args, **kwargs)
+        except _DialogOpen as e:
+            result = {"dialog": e.dialog, "hint": "a JavaScript dialog is open and blocks the page: answer it with "
+                                                  "browser_dialog(accept, text)"}
+        return self._extras(result)
+    return tool
 
 
 def find_chrome() -> str | None:
@@ -309,7 +512,20 @@ class Browser:
     _logged_in: set[str] = field(default_factory=set, repr=False)              # logins filled this session
     _totp_until: dict[str, float] = field(default_factory=dict, repr=False)
     _attempt: dict[str, Any] | None = field(default=None, repr=False)          # the last password fill, unjudged
-    _elements: list[int] = field(default_factory=list, repr=False)   # ref -> backendNodeId
+    _frames: dict[str, dict] = field(default_factory=dict, repr=False)  # iframe in its own process: session -> frame, parent session, url
+    _refs: dict[tuple, int] = field(default_factory=dict, repr=False)     # (session, backendNodeId) -> ref, this document
+    _nodes: dict[int, tuple] = field(default_factory=dict, repr=False)    # ref -> (session, backendNodeId, frame id)
+    _ref_doc: tuple | None = field(default=None, repr=False)              # (tab, loader) the refs belong to
+    _dialogs: dict[str, dict] = field(default_factory=dict, repr=False)   # session -> its open JavaScript dialog
+    _dialog_event: asyncio.Event | None = field(default=None, repr=False)  # set while the current tab has one
+    _navigating: int = field(default=0, repr=False)                       # agentd's own navigations in flight
+    _notes: list[str] = field(default_factory=list, repr=False)           # for the next tool result
+    _downloads: dict[str, dict] = field(default_factory=dict, repr=False)  # guid -> name, path, state, bytes
+    _chooser: tuple | None = field(default=None, repr=False)              # (session, backendNodeId) of a file chooser
+    _human: str | None = field(default=None, repr=False)                  # the hand-off approval while it's pending
+    _actions: deque = field(default_factory=lambda: deque(maxlen=100), repr=False)  # recent tools and their why
+    _watchers: list = field(default_factory=list, repr=False)             # live() queues
+    _cast: tuple | None = field(default=None, repr=False)                 # (session, settings) being screencast
     _blocked: list[str] = field(default_factory=list, repr=False)
     _lock: asyncio.Lock | None = field(default=None, repr=False)
 
@@ -568,7 +784,9 @@ class Browser:
         self._blocked = self._blocked_urls()
         return [asyncio.ensure_future(self._pipe.send(method, params, session)) for method, params in (
             ("Network.enable", {}), ("Network.setBypassServiceWorker", {"bypass": True}),
-            ("Network.setBlockedURLs", {"urls": self._blocked}))]
+            ("Network.setBlockedURLs", {"urls": self._blocked}),
+            # Dialogs and file choosers as events (no native window waits on anyone).
+            ("Page.enable", {}), ("Page.setInterceptFileChooserDialog", {"enabled": True}))]
 
     async def _refresh_blocks(self) -> None:
         """Grants change WebSocket blocking (checked before each action)."""
@@ -640,9 +858,15 @@ class Browser:
                                                {"targetId": page["targetId"], "flatten": True}))["sessionId"]
         self._pages = {self._page_target: self._session}
         await self._send("Page.enable")  # lifecycle only; never Runtime.enable
-        self._pipe.handlers["Fetch.requestPaused"] = self._on_request
-        self._pipe.handlers["Target.attachedToTarget"] = self._on_attached
-        self._pipe.handlers["Target.detachedFromTarget"] = self._on_detached
+        self._pipe.handlers.update({
+            "Fetch.requestPaused": self._on_request, "Target.attachedToTarget": self._on_attached,
+            "Target.detachedFromTarget": self._on_detached, "Page.javascriptDialogOpening": self._on_dialog,
+            "Page.javascriptDialogClosed": self._on_dialog_closed, "Page.fileChooserOpened": self._on_file_chooser,
+            "Page.screencastFrame": self._on_screencast_frame, "Browser.downloadWillBegin": self._on_download_begin,
+            "Browser.downloadProgress": self._on_download_progress})
+        self._download_dir.mkdir(parents=True, exist_ok=True)
+        await self._pipe.send("Browser.setDownloadBehavior", {
+            "behavior": "allowAndName", "downloadPath": str(self._download_dir.resolve()), "eventsEnabled": True})
         await self._send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
         await asyncio.gather(*self._setup_page(self._session), return_exceptions=True)
         # Every other target (new tabs and popups, iframes in their own process, workers) is held
@@ -662,6 +886,8 @@ class Browser:
                     queued = self._setup_page(child)
                 if info.get("type") == "page":
                     self._pages[info["targetId"]] = child
+                elif info.get("type") == "iframe" and session:  # its frame id is its target id
+                    self._frames[child] = {"frame": info["targetId"], "parent": session, "url": info.get("url", "")}
         except (RuntimeError, ConnectionError, asyncio.TimeoutError, AttributeError):
             pass
         finally:
@@ -674,10 +900,130 @@ class Browser:
         tid = params.get("targetId")
         if tid in self._pages and tid != self._page_target:
             del self._pages[tid]
+        self._frames.pop(params.get("sessionId"), None)
+        if self._dialogs.pop(params.get("sessionId"), None) is not None:
+            self._sync_dialog()
 
-    async def _send(self, method: str, params: dict | None = None, timeout: float = 30) -> dict:
+    async def _send(self, method: str, params: dict | None = None, timeout: float = 30,
+                    session: str | None = None) -> dict:
+        """A command to the current tab (or ``session``). A JavaScript dialog blocks the page: a
+        command it would hold up raises _DialogOpen instead of waiting."""
         assert self._pipe is not None
-        return await self._pipe.send(method, params, self._session, timeout)
+        session = session or self._session
+        if method in _DIALOG_SAFE:
+            return await self._pipe.send(method, params, session, timeout)
+        dialog = self._open_dialog()
+        if dialog is not None:
+            raise _DialogOpen(dialog)
+        sent = asyncio.ensure_future(self._pipe.send(method, params, session, timeout))
+        opened = asyncio.ensure_future(self._dialog_opened().wait())
+        try:
+            await asyncio.wait({sent, opened}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            opened.cancel()
+        if sent.done():
+            return sent.result()
+        sent.add_done_callback(_quiet)
+        raise _DialogOpen(self._open_dialog() or {})
+
+    # ------------------------------------------------------------------ #
+    # Dialogs, file choosers, downloads
+    # ------------------------------------------------------------------ #
+
+    def _tab_of(self, session: str | None) -> str | None:
+        """The tab (page session) a frame's session belongs to."""
+        for _ in range(32):
+            if session not in self._frames:
+                break
+            session = self._frames[session]["parent"]
+        return session
+
+    def _dialog_session(self) -> str | None:
+        return next((s for s in self._dialogs if self._tab_of(s) == self._session), None)
+
+    def _open_dialog(self) -> dict | None:
+        """The current tab's open JavaScript dialog: type, message, default."""
+        session = self._dialog_session()
+        return dict(self._dialogs[session]) if session is not None else None
+
+    def _dialog_opened(self) -> asyncio.Event:
+        if self._dialog_event is None:
+            self._dialog_event = asyncio.Event()
+        return self._dialog_event
+
+    def _sync_dialog(self) -> None:
+        event = self._dialog_opened()
+        event.set() if self._dialog_session() is not None else event.clear()
+
+    async def _on_dialog(self, params: dict, session: str | None) -> None:
+        if params.get("type") == "beforeunload" and self._navigating:  # leaving a page agentd navigates away from
+            with contextlib.suppress(RuntimeError, ConnectionError, asyncio.TimeoutError):
+                await self._pipe.send("Page.handleJavaScriptDialog", {"accept": True}, session)
+            self._notes.append("the page asked to confirm leaving it; agentd confirmed")
+            return
+        self._dialogs[session] = {"type": params.get("type"), "message": (params.get("message") or "")[:2000],
+                                  "default": params.get("defaultPrompt") or ""}
+        self._sync_dialog()
+
+    async def _on_dialog_closed(self, params: dict, session: str | None) -> None:
+        if self._dialogs.pop(session, None) is not None:
+            self._sync_dialog()
+
+    async def _on_file_chooser(self, params: dict, session: str | None) -> None:
+        self._chooser = (session, params.get("backendNodeId"))
+
+    @property
+    def _download_dir(self) -> Path:
+        return Path(self.workspace or ".") / ".agentd" / "downloads"
+
+    async def _on_download_begin(self, params: dict, session: str | None) -> None:
+        name = Path(str(params.get("suggestedFilename") or "")).name.strip(". ") or "download"
+        self._downloads[params["guid"]] = {"name": name, "path": None, "state": "in_progress", "bytes": 0,
+                                           "reported": None}
+
+    async def _on_download_progress(self, params: dict, session: str | None) -> None:
+        guid = params.get("guid")
+        d = self._downloads.get(guid)
+        if d is None or d["state"] != "in_progress":
+            return
+        d["bytes"] = int(params.get("receivedBytes") or 0)
+        if max(d["bytes"], int(params.get("totalBytes") or 0)) > MAX_DOWNLOAD:
+            d.update(state="canceled", error=f"larger than {MAX_DOWNLOAD // 2**20} MB")
+            with contextlib.suppress(RuntimeError, ConnectionError, asyncio.TimeoutError):
+                await self._pipe.send("Browser.cancelDownload", {"guid": guid})
+            (self._download_dir / guid).unlink(missing_ok=True)
+        elif params.get("state") == "completed":
+            stem, suffix = Path(d["name"]).stem, Path(d["name"]).suffix
+            target, n = self._download_dir / d["name"], 1
+            while target.exists():
+                target, n = self._download_dir / f"{stem} ({n}){suffix}", n + 1
+            with contextlib.suppress(OSError):
+                (self._download_dir / guid).rename(target)
+            d.update(state="completed", path=str(target))
+        elif params.get("state") == "canceled":
+            d["state"] = "canceled"
+
+    def _download_news(self) -> list[dict]:
+        """Downloads that started or ended since the last tool result."""
+        news = []
+        for d in self._downloads.values():
+            if d["reported"] != d["state"]:
+                d["reported"] = d["state"]
+                news.append({k: d[k] for k in ("name", "path", "state", "bytes", "error") if d.get(k) is not None})
+        return news
+
+    def _note_action(self, tool: str, why: str = "") -> None:
+        self._actions.append({"at": time.time(), "tool": tool, "why": (why or "")[:300]})
+        logger.info("browser %s%s", tool, f": {why}" if why else "")
+
+    def _extras(self, result: Any) -> Any:
+        if isinstance(result, dict):
+            news = self._download_news()
+            if news:
+                result["downloads"] = news
+            if self._notes:
+                result["notes"], self._notes = self._notes, []
+        return host_secrets.scrub(result)
 
     async def _on_request(self, params: dict, session: str | None) -> None:
         url = params.get("request", {}).get("url", "")
@@ -743,8 +1089,8 @@ class Browser:
         elif self._profile is not None:
             shutil.rmtree(self._profile, ignore_errors=True)
             self._profile = None
-        self._elements = []
-        self._pages = {}
+        self._pages, self._frames, self._dialogs = {}, {}, {}
+        self._refs, self._nodes, self._ref_doc, self._chooser, self._cast = {}, {}, None, None, None
         self._login_grants.clear()  # "session" approvals end with the session
         self._site_grants.clear()
         self._used, self._logged_in = set(), set()
@@ -754,41 +1100,66 @@ class Browser:
     # Actions
     # ------------------------------------------------------------------ #
 
-    async def _ready(self) -> None:
+    def _human_pending(self) -> bool:
+        if self._human is None or self.approvals is None:
+            return False
+        a = self.approvals.items.get(self._human)
+        return a is not None and a.status == "pending"
+
+    async def _ready(self, *, dialog_ok: bool = False) -> None:
+        if self._human_pending():
+            raise BrowserAccessError("a person has the browser right now (browser_ask_human): wait until they "
+                                     "hand it back")
         await self._check()
         await self._ensure()
         await self._refresh_blocks()
+        dialog = self._open_dialog()
+        if dialog is not None and not dialog_ok:
+            raise _DialogOpen(dialog)
 
-    async def _isolated(self, expression: str, by_value: bool = True) -> dict:
-        tree = await self._send("Page.getFrameTree")
-        world = await self._send("Page.createIsolatedWorld", {"frameId": tree["frameTree"]["frame"]["id"],
-                                                              "worldName": "agentd"})
+    async def _isolated(self, expression: str, by_value: bool = True, session: str | None = None,
+                        frame: str | None = None) -> dict:
+        """Evaluate in agentd's isolated world of a frame (default: the tab's main frame)."""
+        if frame is None:
+            frame = (await self._send("Page.getFrameTree", session=session))["frameTree"]["frame"]["id"]
+        world = await self._send("Page.createIsolatedWorld", {"frameId": frame, "worldName": "agentd"}, session=session)
         return await self._send("Runtime.evaluate", {"expression": expression, "contextId": world["executionContextId"],
-                                                     "returnByValue": by_value, "awaitPromise": True})
+                                                     "returnByValue": by_value, "awaitPromise": True}, session=session)
 
+    async def _value(self, expression: str) -> Any:
+        return (await self._isolated(expression)).get("result", {}).get("value")
+
+    async def _viewport(self) -> dict:
+        """Viewport size and scroll (CSS px), device pixel ratio, document height, url and title."""
+        return await self._value(_VIEWPORT_JS) or {}
+
+    @_acting
     async def open(self, url: str) -> dict[str, Any]:
         await self._ready()
         if not urlsplit(url).scheme:
             url = "https://" + url
-        result = await self._send("Page.navigate", {"url": url})
-        if result.get("errorText"):
-            host = (urlsplit(url).hostname or "").lower()
-            gated = self._gate_closed(host) if host else None
-            error = result["errorText"]
-            if gated is not None:
-                error = (f"{gated} holds your signed-in session and this session has no grant for it: call "
-                         f"request_site({gated!r}, reason)" + (" (or request_login)" if any(
-                             gated in self._login_sites(n) for n in self.logins) else ""))
-            return host_secrets.scrub({"url": url, "error": error})
-        await self._settle()
+        self._navigating += 1
+        try:
+            result = await self._send("Page.navigate", {"url": url})
+            if result.get("errorText"):
+                host = (urlsplit(url).hostname or "").lower()
+                gated = self._gate_closed(host) if host else None
+                error = result["errorText"]
+                if gated is not None:
+                    error = (f"{gated} holds your signed-in session and this session has no grant for it: call "
+                             f"request_site({gated!r}, reason)" + (" (or request_login)" if any(
+                                 gated in self._login_sites(n) for n in self.logins) else ""))
+                return {"url": url, "error": error}
+            await self._settle()
+        finally:
+            self._navigating -= 1
         await self._dismiss_consent()
         await self._judge_attempt()
-        return await self.snapshot()
+        return await self._snapshot()
 
     async def _settle(self) -> None:
         for _ in range(60):  # wait for the page to settle
-            state = await self._isolated("document.readyState")
-            if state.get("result", {}).get("value") == "complete":
+            if await self._value("document.readyState") == "complete":
                 break
             await asyncio.sleep(0.25)
 
@@ -797,89 +1168,663 @@ class Browser:
         times for two-step banners. Returns the selectors clicked."""
         clicked = []
         for _ in range(rounds):
-            hit = (await self._isolated(_CONSENT_JS))["result"].get("value")
+            hit = await self._value(_CONSENT_JS)
             if not hit:
                 break
-            await self._click_at(hit["x"], hit["y"])
+            await self._mouse(hit["x"], hit["y"])
             clicked.append(hit["sel"])
             await asyncio.sleep(0.6)
         return clicked
 
-    async def _click_at(self, x: float, y: float) -> None:
-        x += random.uniform(-2, 2)
-        y += random.uniform(-2, 2)
-        await self._send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
-        await asyncio.sleep(random.uniform(0.05, 0.15))
-        for kind in ("mousePressed", "mouseReleased"):
-            await self._send("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": "left",
-                                                          "clickCount": 1})
-            await asyncio.sleep(random.uniform(0.04, 0.12))
+    # Mouse and keys ------------------------------------------------------
 
-    async def snapshot(self) -> dict[str, Any]:
-        """The page: URL, title, visible text (trimmed) and numbered interactive elements."""
+    async def _mouse(self, x: float, y: float, button: str = "left", clicks: int = 1, modifiers: int = 0,
+                     jitter: bool = True) -> None:
+        """Move to (x, y) in CSS px of the viewport and click ``clicks`` times (real input events)."""
+        if button not in _BUTTONS:
+            raise ValueError("button is left, right or middle")
+        if jitter:
+            x, y = x + random.uniform(-2, 2), y + random.uniform(-2, 2)
+        pause = (lambda: random.uniform(0.04, 0.12)) if jitter else (lambda: 0.02)
+        await self._send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y, "modifiers": modifiers})
+        await asyncio.sleep(random.uniform(0.05, 0.15) if jitter else 0.02)
+        for count in range(1, max(1, min(int(clicks), 3)) + 1):
+            for kind in ("mousePressed", "mouseReleased"):
+                await self._send("Input.dispatchMouseEvent", {
+                    "type": kind, "x": x, "y": y, "button": button, "clickCount": count, "modifiers": modifiers,
+                    "buttons": _BUTTONS[button] if kind == "mousePressed" else 0})
+                await asyncio.sleep(pause())
+
+    async def _drag_path(self, points: list[tuple[float, float]], jitter: bool = True) -> None:
+        (x, y), rest = points[0], points[1:]
+        await self._send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+        await self._send("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": "left",
+                                                      "buttons": 1, "clickCount": 1})
+        for x, y in rest:
+            await asyncio.sleep(random.uniform(0.01, 0.02) if jitter else 0.015)
+            await self._send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y, "button": "left",
+                                                          "buttons": 1})
+        await self._send("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": "left",
+                                                      "buttons": 0, "clickCount": 1})
+
+    async def _wheel(self, x: float, y: float, dx: float, dy: float) -> None:
+        await self._send("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy})
+
+    async def _key(self, keys: str, repeat: int = 1) -> None:
+        """Press space-separated chords ("Escape", "Tab Tab Enter", "cmd+a Backspace")."""
+        chords = [_chord(c) for c in (keys or "").split()]  # parse all first: a typo sends nothing
+        if not chords:
+            raise ValueError("no keys given (e.g. Escape, Enter, cmd+a)")
+        for _ in range(max(1, min(int(repeat or 1), 100))):
+            for mods, (key, code, vk, text) in chords:
+                bits = 0
+                for bit, mkey, mcode, mvk in mods:
+                    bits |= bit
+                    await self._send("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": mkey, "code": mcode,
+                                                                "windowsVirtualKeyCode": mvk, "modifiers": bits})
+                if bits & 8 and len(key) == 1 and key.isalpha():
+                    key = text = key.upper()
+                plain = bool(text) and not bits & 7  # a non-shift modifier types nothing
+                down = {"type": "keyDown" if plain else "rawKeyDown", "key": key, "code": code,
+                        "windowsVirtualKeyCode": vk, "modifiers": bits}
+                if plain:
+                    down.update(text=text, unmodifiedText=text)
+                command = _MAC_COMMANDS.get((key.lower(), bool(bits & 8))) if sys.platform == "darwin" and bits & 4 else None
+                if command:
+                    down["commands"] = [command]
+                await self._send("Input.dispatchKeyEvent", down)
+                await asyncio.sleep(random.uniform(0.02, 0.06))
+                await self._send("Input.dispatchKeyEvent", {"type": "keyUp", "key": key, "code": code,
+                                                            "windowsVirtualKeyCode": vk, "modifiers": bits})
+                for bit, mkey, mcode, mvk in reversed(mods):
+                    bits &= ~bit
+                    await self._send("Input.dispatchKeyEvent", {"type": "keyUp", "key": mkey, "code": mcode,
+                                                                "windowsVirtualKeyCode": mvk, "modifiers": bits})
+                await asyncio.sleep(random.uniform(0.03, 0.08))
+
+    def _in_view(self, v: dict, *points: float) -> None:
+        for x, y in zip(points[0::2], points[1::2]):
+            if not (0 <= x < v["w"] and 0 <= y < v["h"]):
+                raise ValueError(f"({x:g}, {y:g}) is outside the viewport ({v['w']}x{v['h']} CSS px): "
+                                 "take a screenshot to see where things are")
+
+    async def _after_input(self, settle: float = 0.5) -> dict[str, Any]:
+        await asyncio.sleep(settle)
+        await self._judge_attempt(wait=True)
+        return await self._snapshot()
+
+    @_acting
+    async def click(self, ref: int, button: str = "left", clicks: int = 1, modifiers: str = "") -> dict[str, Any]:
         await self._ready()
-        info = await self._isolated("({url: location.href, title: document.title, "
-                                    "text: (document.body ? document.body.innerText : '').slice(0, 4000)})")
-        elements = (await self._isolated(_SNAPSHOT_JS)).get("result", {}).get("value", []) or []
-        handles = await self._isolated(_SNAPSHOT_JS.replace("out.push({tag", "out.push(el); ({tag"), by_value=False)
-        self._elements = []
-        object_id = handles.get("result", {}).get("objectId")
-        if object_id:
-            props = await self._send("Runtime.getProperties", {"objectId": object_id, "ownProperties": True})
-            for p in sorted((p for p in props.get("result", []) if p["name"].isdigit()), key=lambda p: int(p["name"])):
-                oid = p.get("value", {}).get("objectId")
-                if oid:
-                    node = await self._send("DOM.describeNode", {"objectId": oid})
-                    self._elements.append(node["node"]["backendNodeId"])
-        value = info.get("result", {}).get("value", {})
-        listed = [{"ref": i, **{k: v for k, v in e.items() if v not in (None, "", False)}}
-                  for i, e in enumerate(elements[: len(self._elements)])]
-        return host_secrets.scrub({"url": value.get("url"), "title": value.get("title"),
-                                   "text": value.get("text"), "elements": listed})
+        bits = _modifier_bits(modifiers)
+        await self._mouse(*await self._center(ref), button=button, clicks=clicks, modifiers=bits)
+        return await self._after_input()
+
+    @_acting
+    async def click_at(self, x: float, y: float, button: str = "left", clicks: int = 1,
+                       modifiers: str = "") -> dict[str, Any]:
+        await self._ready()
+        bits = _modifier_bits(modifiers)
+        self._in_view(await self._viewport(), x, y)
+        await self._mouse(x, y, button=button, clicks=clicks, modifiers=bits)
+        return await self._after_input()
+
+    @_acting
+    async def hover(self, x: float | None = None, y: float | None = None, ref: int | None = None) -> dict[str, Any]:
+        await self._ready()
+        if ref is not None:
+            x, y = await self._center(ref)
+        elif x is None or y is None:
+            raise ValueError("hover needs x and y, or a ref")
+        else:
+            self._in_view(await self._viewport(), x, y)
+        await self._send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x + random.uniform(-1, 1),
+                                                      "y": y + random.uniform(-1, 1)})
+        await asyncio.sleep(0.4)  # menus that open on hover
+        return await self._snapshot()
+
+    @_acting
+    async def drag(self, x0: float, y0: float, x1: float, y1: float) -> dict[str, Any]:
+        await self._ready()
+        self._in_view(await self._viewport(), x0, y0, x1, y1)
+        await self._drag_path([(x0, y0), *_curve(x0, y0, x1, y1)])
+        return await self._after_input(0.3)
+
+    @_acting
+    async def scroll(self, direction: str = "down", amount: int = 3, x: float | None = None, y: float | None = None,
+                     ref: int | None = None) -> dict[str, Any]:
+        await self._ready()
+        if ref is not None:
+            session, node, _ = self._node(ref)
+            try:
+                await self._scroll_into_view(session, node)
+            except RuntimeError:
+                raise LookupError(f"element {ref} is no longer on the page: take a new snapshot") from None
+        else:
+            step = {"down": (0, 100), "up": (0, -100), "right": (100, 0), "left": (-100, 0)}.get(direction)
+            if step is None:
+                raise ValueError("direction is up, down, left or right")
+            v = await self._viewport()
+            x, y = (v["w"] / 2 if x is None else x), (v["h"] / 2 if y is None else y)
+            self._in_view(v, x, y)
+            for _ in range(max(1, min(int(amount or 1), 50))):  # a few notches, as a hand scrolls
+                await self._wheel(x, y, *step)
+                await asyncio.sleep(0.04)
+        await asyncio.sleep(0.3)
+        v = await self._viewport()
+        return {**await self._snapshot(), "scroll": [v["x"], v["y"]], "at_end": v["y"] + v["h"] >= v["sh"] - 2}
+
+    @_acting
+    async def key(self, keys: str, repeat: int = 1) -> dict[str, Any]:
+        await self._ready()
+        await self._key(keys, repeat)
+        return await self._after_input(0.3)
+
+    @_acting
+    async def type(self, ref: int | None, text: str, submit: bool = False) -> dict[str, Any]:
+        await self._ready()
+        if ref is not None:
+            session, node, frame = self._node(ref)
+            try:
+                await self._type_into(node, text, session=session, frame=frame)
+            except RuntimeError:
+                raise LookupError(f"element {ref} is no longer on the page: take a new snapshot") from None
+        else:
+            await self._type_focused(text)
+        if submit:
+            await self._key("Enter")
+            await asyncio.sleep(0.3)
+            await self._judge_attempt(wait=True)
+        await asyncio.sleep(0.3)
+        return await self._snapshot()
+
+    async def _type_focused(self, text: str) -> None:
+        """Type into whatever has focus, guarded like a ref (focus goes back to it if the page moves it)."""
+        r = await self._isolated(_ACTIVE_JS, by_value=False)
+        oid = r.get("result", {}).get("objectId")
+        node = (await self._send("DOM.describeNode", {"objectId": oid}))["node"] if oid else None
+        if node is None or node.get("nodeName") in ("BODY", "HTML"):
+            raise LookupError("nothing has focus: click the field first (or pass its ref)")
+        if node.get("nodeName") in ("IFRAME", "FRAME"):  # focus is inside a frame: type there, unguarded
+            for ch in text:
+                await self._send("Input.dispatchKeyEvent", {"type": "char", "text": ch})
+                await asyncio.sleep(random.uniform(0.03, 0.09))
+            return
+        await self._type_into(node["backendNodeId"], text)
+
+    @_acting
+    async def select(self, ref: int, value: str) -> dict[str, Any]:
+        await self._ready()
+        session, node, frame = self._node(ref)
+        try:
+            handle = await self._handle(node, session, frame)
+        except RuntimeError:
+            raise LookupError(f"element {ref} is no longer on the page: take a new snapshot") from None
+        r = await self._on(handle, _SELECT_FN, value, session=session) or {}
+        if r.get("error"):
+            return r
+        await asyncio.sleep(0.3)
+        return {**r, **await self._snapshot()}
+
+    @_acting
+    async def upload(self, paths: list[str], ref: int | None = None) -> dict[str, Any]:
+        await self._ready()
+        files = self._workspace_files(paths)
+        if ref is not None:
+            session, node, frame = self._node(ref)
+            handle = await self._handle(node, session, frame)
+            if not await self._on(handle, "function() { return this.tagName === 'INPUT' && this.type === 'file'; }",
+                                  session=session):
+                raise ValueError(f"element {ref} isn't a file input: click the page's upload button, then call "
+                                 "browser_upload(paths) without a ref")
+        elif self._chooser is not None and self._tab_of(self._chooser[0]) == self._session:
+            session, node = self._chooser
+        else:
+            raise LookupError("no file chooser is open: click the page's upload button first (or pass the file "
+                              "input's ref)")
+        self._chooser = None
+        await self._send("DOM.setFileInputFiles", {"files": [str(f) for f in files], "backendNodeId": node},
+                         session=session)
+        await asyncio.sleep(0.3)
+        return {"uploaded": [f.name for f in files], **await self._snapshot()}
+
+    def _workspace_files(self, paths: list[str]) -> list[Path]:
+        """Workspace-relative paths of files, resolved and confirmed inside the workspace."""
+        if self.workspace is None:
+            raise BrowserAccessError("uploads come from the workspace, and this browser has none")
+        root = Path(self.workspace).resolve()
+        files = []
+        for p in paths or []:
+            rel = Path(str(p))
+            full = (root / rel).resolve()
+            if rel.is_absolute() or ".." in rel.parts or not full.is_relative_to(root):
+                raise BrowserAccessError(f"{p!r} isn't in the workspace: upload workspace-relative paths only")
+            if not full.is_file():
+                raise FileNotFoundError(f"no file {p!r} in the workspace")
+            files.append(full)
+        if not files:
+            raise ValueError("no files given")
+        return files
+
+    async def _history(self, delta: int) -> None:
+        history = await self._send("Page.getNavigationHistory")
+        i = history["currentIndex"] + delta
+        if not 0 <= i < len(history["entries"]):
+            raise LookupError("no page to go back to" if delta < 0 else "no page to go forward to")
+        self._navigating += 1
+        try:
+            await self._send("Page.navigateToHistoryEntry", {"entryId": history["entries"][i]["id"]})
+            await asyncio.sleep(0.3)
+            await self._settle()
+        finally:
+            self._navigating -= 1
+
+    @_acting
+    async def back(self) -> dict[str, Any]:
+        await self._ready()
+        await self._history(-1)
+        return await self._snapshot()
+
+    @_acting
+    async def forward(self) -> dict[str, Any]:
+        await self._ready()
+        await self._history(1)
+        return await self._snapshot()
+
+    @_acting
+    async def reload(self) -> dict[str, Any]:
+        await self._ready()
+        self._navigating += 1
+        try:
+            await self._send("Page.reload")
+            await asyncio.sleep(0.3)
+            await self._settle()
+        finally:
+            self._navigating -= 1
+        return await self._snapshot()
+
+    @_acting
+    async def wait(self, seconds: float = 2, text: str = "") -> dict[str, Any]:
+        await self._ready()
+        deadline = time.monotonic() + max(0.0, min(float(seconds), 10.0))
+        found = None
+        if text:
+            found = False
+            while not found:
+                body = await self._value("document.body ? document.body.innerText : ''") or ""
+                found = text.lower() in body.lower()
+                if found or time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.25)
+        else:
+            await asyncio.sleep(max(0.0, deadline - time.monotonic()))
+        page = await self._snapshot()
+        return page if found is None else {"found": found, **page}
+
+    @_acting
+    async def dialog(self, accept: bool = True, text: str = "") -> dict[str, Any]:
+        await self._ready(dialog_ok=True)
+        session = self._dialog_session()
+        if session is None:
+            raise LookupError("no dialog is open")
+        dialog = self._dialogs.pop(session)
+        params: dict[str, Any] = {"accept": bool(accept)}
+        if text and dialog["type"] == "prompt":
+            params["promptText"] = text
+        await self._pipe.send("Page.handleJavaScriptDialog", params, session)
+        self._sync_dialog()
+        await asyncio.sleep(0.3)
+        return {"answered": dialog, **await self._snapshot()}
+
+    # Reading the page ----------------------------------------------------
+
+    @_acting
+    async def snapshot(self, ref: int | None = None, max_chars: int = 20000,
+                       interactive_only: bool = True) -> dict[str, Any]:
+        """The page: URL, title, the start of its text, and an outline of what can be acted on."""
+        await self._ready()
+        return await self._snapshot(ref, max_chars, interactive_only)
+
+    async def _snapshot(self, ref: int | None = None, max_chars: int = 20000,
+                        interactive_only: bool = True) -> dict[str, Any]:
+        info = await self._value("({url: location.href, title: document.title, "
+                                 "text: document.body ? document.body.innerText : ''})") or {}
+        entries = await self._collect(interactive_only)
+        if ref is not None:
+            start = next((i for i, e in enumerate(entries) if e["ref"] == ref), None)
+            if start is None:
+                raise LookupError(f"no element {ref} on the page now: take a snapshot")
+            base = entries[start]["depth"]
+            end = next((i for i in range(start + 1, len(entries)) if entries[i]["depth"] <= base), len(entries))
+            entries = [{**e, "depth": e["depth"] - base} for e in entries[start:end]]
+        lines, size, truncated = [], 0, False
+        for e in entries:
+            line = _line(e)
+            if size + len(line) + 1 > max(1000, int(max_chars or 20000)):
+                truncated = True
+                break
+            lines.append(line)
+            size += len(line) + 1
+        text = info.get("text") or ""
+        page = {"url": info.get("url"), "title": info.get("title"), "text": text[:2000], "text_total": len(text),
+                "elements": "\n".join(lines)}
+        if truncated:
+            page.update(truncated=True, hint=f"{len(entries) - len(lines)} more elements: narrow with "
+                                             "browser_snapshot(ref=...) on a section, or use browser_find")
+        return page
+
+    def _sync_refs(self, main_frame: dict) -> None:
+        """Refs belong to one document: they reset when the tab's main frame navigates."""
+        doc = (self._page_target, main_frame.get("loaderId"))
+        if doc != self._ref_doc:
+            self._ref_doc, self._refs, self._nodes = doc, {}, {}
+
+    def _ref_for(self, session: str, node: int, frame: str | None) -> int:
+        ref = self._refs.get((session, node))
+        if ref is None:
+            ref = self._refs[(session, node)] = len(self._refs) + 1
+        self._nodes[ref] = (session, node, frame)
+        return ref
+
+    def _node(self, ref: int) -> tuple[str, int, str | None]:
+        if ref not in self._nodes:
+            raise LookupError(f"no element {ref} on this page: take a snapshot (refs reset when the page navigates)")
+        return self._nodes[ref]
+
+    async def _collect(self, interactive_only: bool = True) -> list[dict]:
+        """What a snapshot lists, in document order across frames (iframes in their own process
+        included) and shadow DOM: dicts with ref, depth, role, name, value, states, offscreen."""
+        top = (await self._send("Page.getFrameTree"))["frameTree"]["frame"]
+        self._sync_refs(top)
+        view = await self._viewport()
+        layouts: dict[str, dict] = {}
+        owners: dict[str, dict] = {}
+        out: list[dict] = []
+
+        async def frame(session: str, frame_id: str | None, depth: int, offscreen: bool) -> None:
+            try:
+                nodes = (await self._send("Accessibility.getFullAXTree", {"frameId": frame_id} if frame_id else {},
+                                          session=session))["nodes"]
+            except RuntimeError:
+                await self._fallback(session, frame_id, depth, offscreen, out)
+                return
+            if session not in layouts:
+                layouts[session] = await self._layout(session, top["id"] if session == self._session else None)
+                owners[session] = await self._frame_owners(session)
+            lay, own = layouts[session], owners[session]
+            by_id = {n["nodeId"]: n for n in nodes}
+            stack = [(n, depth, offscreen, "") for n in reversed([n for n in nodes if not n.get("parentId")])]
+            while stack:
+                n, d, off, context = stack.pop()
+                role = (n.get("role") or {}).get("value") or ""
+                bid = n.get("backendDOMNodeId")
+                info = lay.get(bid) if bid else None
+                if info is not None and info["top"] and info["rect"] is not None:
+                    off = _off_view(info["rect"], view)
+                entry = None
+                if not n.get("ignored") and self._listed(n, role, info, interactive_only, context):
+                    entry = self._entry(n, role, info, session, frame_id, d, off)
+                    if not entry["name"] and entry["role"] in ("clickable", "iframe"):
+                        entry["name"] = _ax_text(n, by_id)[:150]  # generic elements have no name of their own
+                    out.append(entry)
+                inner = d + 1 if entry is not None else d
+                name = entry["name"] if entry is not None else context
+                if bid in own:  # an iframe: its document goes under it
+                    child_session, child_frame, url = own[bid]
+                    if entry is not None:
+                        entry["holds"] = _frame_label(url)
+                    await frame(child_session, child_frame, inner, off)
+                for cid in reversed(n.get("childIds") or []):
+                    if cid in by_id:
+                        stack.append((by_id[cid], inner, off, name))
+
+        await frame(self._session, top["id"], 0, False)
+        return out
+
+    def _listed(self, n: dict, role: str, info: dict | None, interactive_only: bool, context: str) -> bool:
+        if role in _INTERACTIVE_ROLES or role in _CONTEXT_ROLES:
+            return True
+        props = {p["name"]: (p.get("value") or {}).get("value") for p in n.get("properties") or []}
+        if props.get("editable") in ("plaintext", "richtext") and props.get("focusable"):
+            return True
+        if info is not None and info["clickable"]:
+            return True
+        if interactive_only:
+            return False
+        name = ((n.get("name") or {}).get("value") or "").strip()
+        if role in ("StaticText", "LabelText"):
+            return bool(name) and name not in context
+        return role not in _QUIET_ROLES
+
+    def _entry(self, n: dict, role: str, info: dict | None, session: str, frame_id: str | None, depth: int,
+               offscreen: bool) -> dict:
+        props = {p["name"]: (p.get("value") or {}).get("value") for p in n.get("properties") or []}
+        attrs = info["attrs"] if info else {}
+        value = (n.get("value") or {}).get("value")
+        if attrs.get("type", "").lower() == "password" or value in (None, ""):
+            value = None  # a password's value is never read
+        states = []
+        if role in _CHECKABLE_ROLES or "checked" in props:
+            states.append({"true": "checked", "false": "unchecked", "mixed": "mixed"}.get(str(props.get("checked")).lower(),
+                                                                                       "unchecked"))
+        if str(props.get("pressed")).lower() == "true":
+            states.append("pressed")
+        if props.get("expanded") is not None:
+            states.append("expanded" if props["expanded"] else "collapsed")
+        for flag in ("selected", "disabled", "focused"):
+            if props.get(flag) is True:
+                states.append(flag)
+        bid = n.get("backendDOMNodeId")
+        name = ((n.get("name") or {}).get("value") or "").strip()
+        shown = "iframe" if role == "Iframe" else "clickable" if role in _QUIET_ROLES else role
+        return {"ref": self._ref_for(session, bid, frame_id) if bid else None, "depth": depth, "role": shown,
+                "name": name[:150], "value": str(value)[:150] if value is not None else None, "states": states,
+                "offscreen": offscreen, "extra": " ".join(v for k, v in attrs.items() if k in
+                                                          ("placeholder", "title", "aria-label"))}
+
+    async def _layout(self, session: str, top_frame: str | None) -> dict[int, dict]:
+        """Per backendNodeId: some attributes, its box (document coordinates; only the top
+        document's are compared with the viewport) and whether it looks clickable: the outermost
+        element with a pointer cursor, a tabindex, or an onclick (handlers attached in script are
+        invisible to the accessibility tree, and usually delegated to the root anyway)."""
+        try:
+            snap = await self._send("DOMSnapshot.captureSnapshot", {"computedStyles": ["cursor"]}, session=session)
+        except RuntimeError:
+            return {}
+        strings, out = snap["strings"], {}
+        for doc in snap["documents"]:
+            top = top_frame is not None and strings[doc["frameId"]] == top_frame
+            nodes, layout = doc["nodes"], doc["layout"]
+            cursor, rects = {}, {}
+            for k, ni in enumerate(layout["nodeIndex"]):
+                style = layout["styles"][k]
+                cursor[ni] = strings[style[0]] if style else ""
+                rects[ni] = layout["bounds"][k]
+            parents, kinds = nodes["parentIndex"], nodes.get("nodeType") or []
+            attributes, bids = nodes.get("attributes") or [], nodes["backendNodeId"]
+            inherited = [""] * len(bids)
+            for ni, bid in enumerate(bids):
+                parent = inherited[parents[ni]] if parents[ni] >= 0 else ""
+                inherited[ni] = cursor.get(ni, parent)
+                if ni >= len(kinds) or kinds[ni] != 1:
+                    continue
+                a = attributes[ni] if ni < len(attributes) else []
+                attrs = {strings[a[i]]: strings[a[i + 1]] for i in range(0, len(a) - 1, 2) if strings[a[i]] in _LAYOUT_ATTRS}
+                rect = rects.get(ni)
+                try:
+                    tabindex = int(attrs.get("tabindex", ""))
+                except ValueError:
+                    tabindex = -1
+                clickable = rect is not None and rect[2] >= 2 and rect[3] >= 2 and (
+                    (cursor.get(ni) == "pointer" and parent != "pointer") or tabindex >= 0 or "onclick" in attrs)
+                out[bid] = {"attrs": attrs, "rect": rect, "top": top, "clickable": clickable}
+        return out
+
+    async def _frame_owners(self, session: str) -> dict[int, tuple[str, str | None, str]]:
+        """The iframes whose documents a session holds or attached: owner backendNodeId ->
+        (the document's session, its frame id there or None for that session's root, url)."""
+        owners: dict[int, tuple[str, str | None, str]] = {}
+        try:
+            tree = (await self._send("Page.getFrameTree", session=session))["frameTree"]
+        except RuntimeError:
+            return owners
+        own_process = {f["frame"]: s for s, f in self._frames.items() if f["parent"] == session}
+
+        def walk(t: dict):
+            for c in t.get("childFrames") or []:
+                yield c["frame"]
+                yield from walk(c)
+        found = [(f["id"], session, f["id"], f.get("url", "")) for f in walk(tree) if f["id"] not in own_process]
+        for fid, child in own_process.items():
+            with contextlib.suppress(RuntimeError, KeyError):
+                url = (await self._send("Page.getFrameTree", session=child))["frameTree"]["frame"].get("url", "")
+                found.append((fid, child, None, url))
+        for fid, child, child_frame, url in found:
+            with contextlib.suppress(RuntimeError, KeyError):
+                owner = await self._send("DOM.getFrameOwner", {"frameId": fid}, session=session)
+                owners[owner["backendNodeId"]] = (child, child_frame, url)
+        return owners
+
+    async def _fallback(self, session: str, frame_id: str | None, depth: int, offscreen: bool, out: list) -> None:
+        """A frame whose accessibility tree can't be read: its interactive elements by selector."""
+        with contextlib.suppress(RuntimeError, KeyError):
+            values = (await self._isolated(_FALLBACK_JS % "info(el)", session=session, frame=frame_id)
+                      ).get("result", {}).get("value") or []
+            handles = await self._isolated(_FALLBACK_JS % "el", by_value=False, session=session, frame=frame_id)
+            oid = handles.get("result", {}).get("objectId")
+            props = (await self._send("Runtime.getProperties", {"objectId": oid, "ownProperties": True},
+                                      session=session)).get("result", []) if oid else []
+            for p in sorted((p for p in props if p["name"].isdigit()), key=lambda p: int(p["name"])):
+                i, node_oid = int(p["name"]), p.get("value", {}).get("objectId")
+                if i >= len(values) or not node_oid:
+                    continue
+                bid = (await self._send("DOM.describeNode", {"objectId": node_oid}, session=session))["node"]["backendNodeId"]
+                v = values[i]
+                out.append({"ref": self._ref_for(session, bid, frame_id), "depth": depth, "role": v["role"],
+                            "name": v["name"], "value": v.get("value"), "offscreen": offscreen, "extra": "",
+                            "states": [s for s in ("checked", "disabled") if v.get(s)]})
+
+    @_acting
+    async def text(self, offset: int = 0, limit: int = 20000) -> dict[str, Any]:
+        await self._ready()
+        info = await self._value("({url: location.href, text: document.body ? document.body.innerText : ''})") or {}
+        text, offset = info.get("text") or "", max(0, int(offset or 0))
+        return {"url": info.get("url"), "text": text[offset:offset + max(1, int(limit or 20000))], "offset": offset,
+                "total": len(text)}
+
+    @_acting
+    async def find(self, query: str, limit: int = 20) -> dict[str, Any]:
+        await self._ready()
+        words = [w for w in re.split(r"\W+", (query or "").lower()) if w]
+        if not words:
+            raise ValueError("describe the element, e.g. 'play button' or 'search box'")
+        scored = []
+        for i, e in enumerate(await self._collect(interactive_only=True)):
+            if e["ref"] is None:
+                continue
+            hay = f"{e['role']} {e['name']} {e.get('value') or ''} {e['extra']}".lower()
+            tokens = set(re.split(r"\W+", hay))
+            score = sum(2 if w in tokens else 1 if w in hay else 0 for w in words) / (2 * len(words))
+            if score > 0:
+                scored.append((-score, i, e))
+        scored.sort(key=lambda t: t[:2])
+        return {"query": query, "matches": "\n".join(_line({**e, "depth": 0}) for _, _, e in scored[:max(1, int(limit or 20))])}
+
+    @_acting
+    async def screenshot(self, scale: float = 1.0, region: list[int] | None = None, png: bool = False) -> dict[str, Any]:
+        await self._ready()
+        v = await self._viewport()
+        scale = max(0.1, float(scale or 1.0))
+        if region:
+            if len(region) != 4:
+                raise ValueError("region is [x0, y0, x1, y1] in CSS px of the viewport")
+            x0, y0 = max(0.0, float(region[0])), max(0.0, float(region[1]))
+            x1, y1 = min(float(v["w"]), float(region[2])), min(float(v["h"]), float(region[3]))
+            if x1 - x0 < 1 or y1 - y0 < 1:
+                raise ValueError("region is empty or outside the viewport")
+            scale = max(scale, min(4.0, v["w"] / (x1 - x0)))  # zoom in on it
+        else:
+            x0, y0, x1, y1 = 0.0, 0.0, float(v["w"]), float(v["h"])
+        # Clip in document coordinates; pixels = CSS px x scale, whatever the display's pixel ratio.
+        clip = {"x": v["x"] + x0, "y": v["y"] + y0, "width": x1 - x0, "height": y1 - y0, "scale": scale / (v["dpr"] or 1)}
+        shot = await self._send("Page.captureScreenshot", {"format": "png" if png else "jpeg", "clip": clip,
+                                                           **({} if png else {"quality": 80})})
+        data = base64.b64decode(shot["data"])
+        width, height = _png_size(data) if png else _jpeg_size(data)
+        base = Path(self.workspace or ".") / ".agentd" / "browser"
+        base.mkdir(parents=True, exist_ok=True)
+        path = base / f"page-{int(time.time() * 1000)}.{'png' if png else 'jpg'}"
+        path.write_bytes(data)
+        if width and abs(width - (x1 - x0) * scale) > 1:  # not what was asked (an unexpected pixel ratio): what it is
+            scale = width / (x1 - x0)
+        out = {"path": str(path), "width": width, "height": height, "scale": round(scale, 4),
+               "viewport": [v["w"], v["h"]], "scroll": [v["x"], v["y"]], "url": v.get("url"), "title": v.get("title")}
+        if region:
+            out["origin"] = [x0, y0]
+        return out
+
+    # Where elements are --------------------------------------------------
+
+    async def _scroll_into_view(self, session: str, node: int) -> None:
+        frame = self._frames.get(session)
+        if frame is not None:  # the iframe holding it, first
+            owner = await self._send("DOM.getFrameOwner", {"frameId": frame["frame"]}, session=frame["parent"])
+            await self._scroll_into_view(frame["parent"], owner["backendNodeId"])
+        await self._send("DOM.scrollIntoViewIfNeeded", {"backendNodeId": node}, session=session)
+
+    async def _frame_offset(self, session: str) -> tuple[float, float]:
+        """Where an iframe in its own process sits in the tab's viewport (box models in its
+        session are relative to it); same-process frames need nothing."""
+        x = y = 0.0
+        for _ in range(16):
+            frame = self._frames.get(session)
+            if frame is None:
+                break
+            owner = await self._send("DOM.getFrameOwner", {"frameId": frame["frame"]}, session=frame["parent"])
+            quad = (await self._send("DOM.getBoxModel", {"backendNodeId": owner["backendNodeId"]},
+                                     session=frame["parent"]))["model"]["content"]
+            x, y, session = x + quad[0], y + quad[1], frame["parent"]
+        return x, y
 
     async def _center(self, ref: int) -> tuple[float, float]:
-        if not 0 <= ref < len(self._elements):
-            raise LookupError(f"no element {ref}: take a snapshot first")
-        node = self._elements[ref]
-        await self._send("DOM.scrollIntoViewIfNeeded", {"backendNodeId": node})
-        quad = (await self._send("DOM.getBoxModel", {"backendNodeId": node}))["model"]["content"]
-        return sum(quad[0::2]) / 4, sum(quad[1::2]) / 4
+        session, node, _ = self._node(ref)
+        try:
+            await self._scroll_into_view(session, node)
+            quad = (await self._send("DOM.getBoxModel", {"backendNodeId": node}, session=session))["model"]["content"]
+            dx, dy = await self._frame_offset(session)
+        except RuntimeError:
+            raise LookupError(f"element {ref} is no longer on the page (or has no box): take a new snapshot") from None
+        return dx + sum(quad[0::2]) / 4, dy + sum(quad[1::2]) / 4
 
-    async def click(self, ref: int) -> dict[str, Any]:
-        await self._ready()
-        await self._click_at(*await self._center(ref))
-        await asyncio.sleep(0.5)
-        await self._judge_attempt(wait=True)
-        return await self.snapshot()
-
-    async def _handle(self, node: int) -> str:
-        """A handle on a DOM node in agentd's isolated world (the page's scripts can't see our calls)."""
-        tree = await self._send("Page.getFrameTree")
-        world = await self._send("Page.createIsolatedWorld", {"frameId": tree["frameTree"]["frame"]["id"],
-                                                              "worldName": "agentd"})
-        obj = await self._send("DOM.resolveNode", {"backendNodeId": node,
-                                                   "executionContextId": world["executionContextId"]})
+    async def _handle(self, node: int, session: str | None = None, frame: str | None = None) -> str:
+        """A handle on a DOM node in agentd's isolated world of its frame (the page's scripts can't see our calls)."""
+        if frame is None:
+            frame = (await self._send("Page.getFrameTree", session=session))["frameTree"]["frame"]["id"]
+        world = await self._send("Page.createIsolatedWorld", {"frameId": frame, "worldName": "agentd"}, session=session)
+        obj = await self._send("DOM.resolveNode", {"backendNodeId": node, "executionContextId": world["executionContextId"]},
+                               session=session)
         return obj["object"]["objectId"]
 
-    async def _on(self, handle: str, function: str) -> Any:
+    async def _on(self, handle: str, function: str, *args: Any, session: str | None = None) -> Any:
         r = await self._send("Runtime.callFunctionOn", {"objectId": handle, "functionDeclaration": function,
-                                                        "returnByValue": True})
+                                                        "arguments": [{"value": a} for a in args],
+                                                        "returnByValue": True}, session=session)
         return r.get("result", {}).get("value")
 
-    async def _type_into(self, node: int, text: str, *, clear: bool = False) -> None:
+    async def _type_into(self, node: int, text: str, *, clear: bool = False, session: str | None = None,
+                         frame: str | None = None) -> None:
         """Type ``text`` into a DOM node. Before each character, focus goes back to it if the
         page moved it (a cookie banner, a chat widget), so no keystroke lands elsewhere."""
-        handle = await self._handle(node)
+        handle = await self._handle(node, session, frame)
         focused = "function() { const r = this.getRootNode(); return (r.activeElement || document.activeElement) === this; }"
-        await self._send("DOM.focus", {"backendNodeId": node})
+        await self._send("DOM.focus", {"backendNodeId": node}, session=session)
         if clear:  # select what's there and delete it with a real key press (frameworks see the change)
-            await self._on(handle, "function() { if (this.select) this.select(); else document.execCommand('selectAll'); }")
-            for kind in ("keyDown", "keyUp"):
-                await self._send("Input.dispatchKeyEvent", {"type": kind, "key": "Backspace", "code": "Backspace",
-                                                            "windowsVirtualKeyCode": 8})
+            await self._on(handle, "function() { if (this.select) this.select(); else document.execCommand('selectAll'); }",
+                           session=session)
+            await self._key("Backspace")
         for ch in text:
-            if not await self._on(handle, focused):
-                await self._send("DOM.focus", {"backendNodeId": node})
+            if not await self._on(handle, focused, session=session):
+                await self._send("DOM.focus", {"backendNodeId": node}, session=session)
             await self._send("Input.dispatchKeyEvent", {"type": "char", "text": ch})
             await asyncio.sleep(random.uniform(0.03, 0.09))
 
@@ -896,42 +1841,153 @@ class Browser:
         raise BrowserAccessError("the page took focus while typing (or the field doesn't take the whole "
                                  "credential): don't submit")
 
-    async def type(self, ref: int, text: str, submit: bool = False) -> dict[str, Any]:
-        await self._ready()
-        if not 0 <= ref < len(self._elements):
-            raise LookupError(f"no element {ref}: take a snapshot first")
-        await self._type_into(self._elements[ref], text)
-        if submit:
-            await self._press_enter()
-            await asyncio.sleep(0.3)
-            await self._judge_attempt(wait=True)
-        await asyncio.sleep(0.3)
-        return await self.snapshot()
+    # ------------------------------------------------------------------ #
+    # Handing a step to a person
+    # ------------------------------------------------------------------ #
 
-    async def _press_enter(self) -> None:
-        for kind in ("keyDown", "keyUp"):
-            await self._send("Input.dispatchKeyEvent", {"type": kind, "key": "Enter", "code": "Enter",
-                                                        "windowsVirtualKeyCode": 13, "text": "\r" if kind == "keyDown" else ""})
-
-    async def screenshot(self) -> dict[str, Any]:
+    @_acting
+    async def ask_human(self, reason: str, minutes: int = 10) -> dict[str, Any]:
+        """Hand the browser to a person (an approval of kind browser_human) until they decide it:
+        any grant means done, deny means they couldn't. Blocks the agent's other browser tools."""
         await self._ready()
-        shot = await self._send("Page.captureScreenshot", {"format": "png"})
-        base = Path(self.workspace or ".") / ".agentd" / "browser"
-        base.mkdir(parents=True, exist_ok=True)
-        path = base / f"page-{int(time.time() * 1000)}.png"
-        path.write_bytes(base64.b64decode(shot["data"]))
-        return {"path": str(path)}
+        if self.approvals is None:
+            raise BrowserAccessError("handing a step to a person needs an approver (none is configured)")
+        info = host_secrets.scrub(await self._value("({url: location.href, title: document.title})") or {})
+        approval = self.approvals.request("browser_human", "", {
+            "reason": reason, "url": info.get("url"), "title": info.get("title"), "tab": (self._page_target or "")[:8]},
+            reason)
+        self._human = approval.id
+        try:
+            status = await self.approvals.wait(approval.id, timeout=60 * max(1, int(minutes or 10)))
+        finally:
+            self._human = None
+        a = self.approvals.items.get(approval.id)
+        if a is not None and a.status == "pending":
+            a.status = "expired"  # nobody answered in time: off the approver's list
+        out: dict[str, Any] = {"status": "done" if status in _GRANTED else "cancelled" if status == "deny" else "timeout"}
+        if a is not None and a.note:
+            out["note"] = a.note
+        await self._ready()
+        return {**out, **await self._snapshot()}
+
+    async def human_input(self, event: dict[str, Any]) -> None:
+        """Input from the person a step was handed to (only while that hand-off is pending), in CSS
+        px of the viewport: tap, long_press (a right click), drag (points), scroll (dx, dy), text,
+        key (chords as browser_key), back, dialog (accept, text). Typed text is never logged."""
+        if self._pipe is None or not self._human_pending():
+            raise BrowserAccessError("no hand-off in progress: a person acts in the browser only after "
+                                     "browser_ask_human")
+        kind = event.get("type")
+        logger.info("browser: human input (%s)", kind)
+        try:
+            if kind in ("tap", "long_press"):
+                await self._mouse(float(event["x"]), float(event["y"]), button="left" if kind == "tap" else "right",
+                                  jitter=False)
+            elif kind == "drag":
+                points = [(float(x), float(y)) for x, y in event["points"]]
+                if len(points) < 2:
+                    raise ValueError("a drag needs two points or more")
+                await self._drag_path(points, jitter=False)
+            elif kind == "scroll":
+                await self._wheel(float(event["x"]), float(event["y"]), float(event.get("dx") or 0),
+                                  float(event.get("dy") or 0))
+            elif kind == "text":
+                for ch in str(event.get("text") or ""):
+                    await self._send("Input.dispatchKeyEvent", {"type": "char", "text": ch})
+            elif kind == "key":
+                await self._key(str(event.get("keys") or ""))
+            elif kind == "back":
+                await self._history(-1)
+            elif kind == "dialog":
+                session = self._dialog_session()
+                if session is None:
+                    raise LookupError("no dialog is open")
+                dialog = self._dialogs.pop(session)
+                params: dict[str, Any] = {"accept": bool(event.get("accept", True))}
+                if dialog["type"] == "prompt" and event.get("text"):
+                    params["promptText"] = str(event["text"])
+                await self._pipe.send("Page.handleJavaScriptDialog", params, session)
+                self._sync_dialog()
+            else:
+                raise ValueError(f"unknown input {kind!r}")
+        except _DialogOpen as e:
+            raise BrowserAccessError(f"a {e.dialog.get('type')} dialog is open: answer it first "
+                                     "({'type': 'dialog', 'accept': true})") from None
+
+    async def live(self, max_width: int = 1080, quality: int = 60) -> AsyncIterator[dict[str, Any]]:
+        """The current tab as JPEG frames, for a person to watch (following tab switches), while
+        the browser lease lasts: jpeg, width/height (pixels), css_width/css_height, scroll, url,
+        title, the agent's last action, an open dialog, and whether a hand-off is pending."""
+        await self._check()
+        await self._ensure()
+        queue: asyncio.Queue = asyncio.Queue(maxsize=2)
+        self._watchers.append(queue)
+        try:
+            while self._pipe is not None:
+                try:
+                    await self._check()
+                except BrowserAccessError:
+                    return
+                if self._cast is None or self._cast[0] != self._session:
+                    await self._start_cast(max_width, quality)
+                try:
+                    params = await asyncio.wait_for(queue.get(), 0.5)
+                except asyncio.TimeoutError:
+                    continue
+                yield await self._frame(params)
+        finally:
+            self._watchers.remove(queue)
+            if not self._watchers:
+                await self._stop_cast()
+
+    async def _start_cast(self, max_width: int, quality: int) -> None:
+        await self._stop_cast()
+        self._cast = (self._session, (max_width, quality))
+        await self._pipe.send("Page.startScreencast", {"format": "jpeg", "quality": int(quality),
+                                                       "maxWidth": int(max_width), "everyNthFrame": 1}, self._session)
+
+    async def _stop_cast(self) -> None:
+        if self._cast is not None and self._pipe is not None:
+            with contextlib.suppress(RuntimeError, ConnectionError, asyncio.TimeoutError):
+                await self._pipe.send("Page.stopScreencast", {}, self._cast[0])
+        self._cast = None
+
+    async def _on_screencast_frame(self, params: dict, session: str | None) -> None:
+        with contextlib.suppress(RuntimeError, ConnectionError, asyncio.TimeoutError):
+            await self._pipe.send("Page.screencastFrameAck", {"sessionId": params.get("sessionId")}, session)
+        if self._cast is None or session != self._cast[0]:
+            return
+        for queue in list(self._watchers):
+            if queue.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()  # a slow watcher gets the newest frame
+            queue.put_nowait(params)
+
+    async def _frame(self, params: dict) -> dict[str, Any]:
+        meta, data = params.get("metadata") or {}, base64.b64decode(params.get("data") or "")
+        width, height = _jpeg_size(data)
+        info: dict = {}
+        with contextlib.suppress(RuntimeError, ConnectionError, asyncio.TimeoutError):
+            info = (await self._pipe.send("Target.getTargetInfo", {"targetId": self._page_target}))["targetInfo"]
+        last = self._actions[-1] if self._actions else None
+        return {"jpeg": data, "width": width, "height": height, "css_width": meta.get("deviceWidth"),
+                "css_height": meta.get("deviceHeight"),
+                "scroll": [meta.get("scrollOffsetX", 0), meta.get("scrollOffsetY", 0)],
+                "url": host_secrets.scrub(info.get("url")), "title": host_secrets.scrub(info.get("title")),
+                "action": host_secrets.scrub(last), "dialog": host_secrets.scrub(self._open_dialog()),
+                "human": self._human_pending()}
 
     # ------------------------------------------------------------------ #
     # Tabs
     # ------------------------------------------------------------------ #
 
+    @_acting
     async def tabs(self) -> list[dict[str, Any]]:
-        await self._ready()
+        await self._ready(dialog_ok=True)
         infos = (await self._pipe.send("Target.getTargets"))["targetInfos"]
-        return host_secrets.scrub([{"id": t["targetId"][:8], "url": t["url"], "title": t.get("title", ""),
-                                    "current": t["targetId"] == self._page_target}
-                                   for t in infos if t["type"] == "page" and t["targetId"] in self._pages])
+        return [{"id": t["targetId"][:8], "url": t["url"], "title": t.get("title", ""),
+                 "current": t["targetId"] == self._page_target}
+                for t in infos if t["type"] == "page" and t["targetId"] in self._pages]
 
     def _tab(self, tab_id: str) -> str:
         matches = [t for t in self._pages if t.startswith(tab_id)]
@@ -939,16 +1995,21 @@ class Browser:
             raise LookupError(f"no tab {tab_id!r}: see browser_tabs")
         return matches[0]
 
-    async def switch_tab(self, tab_id: str) -> dict[str, Any]:
-        await self._ready()
-        target = self._tab(tab_id)
+    def _use_tab(self, target: str) -> None:
         self._page_target, self._session = target, self._pages[target]
-        await self._pipe.send("Target.activateTarget", {"targetId": target})
-        self._elements = []
-        return await self.snapshot()
+        self._sync_dialog()
 
+    @_acting
+    async def switch_tab(self, tab_id: str) -> dict[str, Any]:
+        await self._ready(dialog_ok=True)
+        target = self._tab(tab_id)
+        self._use_tab(target)
+        await self._pipe.send("Target.activateTarget", {"targetId": target})
+        return await self._snapshot()
+
+    @_acting
     async def new_tab(self, url: str) -> dict[str, Any]:
-        await self._ready()
+        await self._ready(dialog_ok=True)
         target = (await self._pipe.send("Target.createTarget", {"url": "about:blank"}))["targetId"]
         for _ in range(50):  # attached (and policed) by auto-attach
             if target in self._pages:
@@ -956,23 +2017,21 @@ class Browser:
             await asyncio.sleep(0.1)
         else:
             raise RuntimeError("the new tab didn't attach")
-        self._page_target, self._session = target, self._pages[target]
-        self._elements = []
-        return await self.open(url)
+        self._use_tab(target)
+        return await Browser.open.__wrapped__(self, url)
 
+    @_acting
     async def close_tab(self, tab_id: str) -> dict[str, Any]:
-        await self._ready()
+        await self._ready(dialog_ok=True)
         target = self._tab(tab_id)
         if len(self._pages) == 1:
             raise LookupError("that's the last tab: use browser_close to end the session")
         await self._pipe.send("Target.closeTarget", {"targetId": target})
         self._pages.pop(target, None)
         if target == self._page_target:
-            self._page_target = next(iter(self._pages))
-            self._session = self._pages[self._page_target]
+            self._use_tab(next(iter(self._pages)))
             await self._pipe.send("Target.activateTarget", {"targetId": self._page_target})
-            self._elements = []
-        return {"closed": tab_id, "tabs": await self.tabs()}
+        return {"closed": tab_id, "tabs": await Browser.tabs.__wrapped__(self)}
 
     # ------------------------------------------------------------------ #
     # Filling a login form
@@ -1076,6 +2135,7 @@ class Browser:
         if not failed:
             self._logged_in.add(site)
 
+    @_acting
     async def fill_login(self, site: str) -> dict[str, Any]:
         """Fill the login form on the current page from fnox: fields picked by structure, only on
         the login's hosts, not submitted (the agent clicks the form's button)."""
@@ -1137,7 +2197,7 @@ class Browser:
             elif step == "username":
                 await self._fill_field(plan["username"], host_secrets.secret(conf["username"], **kw))
                 filled.append("username")
-        page = await self.snapshot()
+        page = await self._snapshot()
         return {"filled": filled, "next": "click the form's sign-in button once (never retry a failed login)",
                 **page}
 
@@ -1190,7 +2250,7 @@ async def _answer(r: dict) -> dict:
 
 
 async def request_browser(minutes: int, reason: str) -> dict:
-    """Ask the human for a browser session for some minutes. Returns an approval id and its status; browser tools work once approved.
+    """Ask the human for a browser session for some minutes: a real, visible Chrome window on the host computer (not headless), with the human's saved sessions for approved sites. Nobody is usually watching it; ask with browser_ask_human when a step needs a person. Returns an approval id and its status; browser tools work once approved.
 
     minutes: how long the task needs the browser
     reason: what for, for the human approving
@@ -1216,40 +2276,198 @@ async def request_site(site: str, reason: str) -> dict:
     return await _answer(_b().request_site(site, reason))
 
 
-async def browser_open(url: str) -> dict:
-    """Open a URL in the current tab; returns the page (text and numbered elements).
+async def browser_open(url: str, why: str = "") -> dict:
+    """Open a URL in the current tab; returns the page (see browser_snapshot).
 
     url: the address
+    why: one line on why you're doing this (shown to whoever watches the browser)
     """
-    return await _b().open(url)
+    return await _b().open(url, why=why)
 
 
-async def browser_snapshot() -> dict:
-    """The current page: URL, title, visible text and numbered interactive elements."""
-    return await _b().snapshot()
+async def browser_snapshot(ref: int | None = None, max_chars: int = 20000, interactive_only: bool = True) -> dict:
+    """The current page: URL, title, the start of its text (text_total says how long it is), and an outline of what you can act on, one element per line: [ref] role "name" value=... (states). It covers every frame (iframes included) and shadow DOM; refs stay valid while the page doesn't navigate. It doesn't show canvas, video or image content: use browser_screenshot for those.
+    How to work: snapshot and refs first. When an element isn't listed or the page is visual (players, maps, canvases), take a screenshot and use browser_click_at and friends. On long pages, use browser_find; to read, use browser_text.
+
+    ref: list only this element's part of the page (e.g. a dialog, a menu, a list)
+    max_chars: how much outline to return (more is marked truncated)
+    interactive_only: false lists text and structure too, not just what can be acted on
+    """
+    return await _b().snapshot(ref, max_chars, interactive_only)
 
 
-async def browser_click(ref: int) -> dict:
-    """Click an element from the last snapshot.
+async def browser_find(query: str, limit: int = 20) -> dict:
+    """Find elements on the current page by description, for when the snapshot is long; describe the element ('play button', 'search box'). Returns matching outline lines with refs.
+
+    query: what you're looking for
+    limit: how many matches at most
+    """
+    return await _b().find(query, limit)
+
+
+async def browser_text(offset: int = 0, limit: int = 20000) -> dict:
+    """Read the current page's text (what a person would read), from offset; total says how long it is.
+
+    offset: where to start, in characters
+    limit: how many characters
+    """
+    return await _b().text(offset, limit)
+
+
+async def browser_click(ref: int, button: str = "left", clicks: int = 1, modifiers: str = "", why: str = "") -> dict:
+    """Click an element from the snapshot. If nothing changed, take a screenshot before trying again; don't click the same thing three times.
 
     ref: the element's number
+    button: left, right or middle
+    clicks: 1, 2 (double click) or 3
+    modifiers: keys held while clicking, e.g. cmd, shift, cmd+shift
+    why: one line on why you're doing this (shown to whoever watches the browser)
     """
-    return await _b().click(ref)
+    return await _b().click(ref, button, clicks, modifiers, why=why)
 
 
-async def browser_type(ref: int, text: str, submit: bool = False) -> dict:
-    """Type into an element from the last snapshot (not for credentials: use browser_fill_login).
+async def browser_click_at(x: float, y: float, button: str = "left", clicks: int = 1, modifiers: str = "",
+                           why: str = "") -> dict:
+    """Click at a point of the viewport, in CSS px (from a screenshot: image x,y divided by its scale). For what the snapshot doesn't list (canvases, players, maps, iframes' insides). If nothing changed, take a screenshot before trying again.
 
-    ref: the element's number
+    x: from the left of the viewport
+    y: from the top of the viewport
+    button: left, right or middle
+    clicks: 1, 2 (double click) or 3
+    modifiers: keys held while clicking, e.g. cmd, shift
+    why: one line on why you're doing this (shown to whoever watches the browser)
+    """
+    return await _b().click_at(x, y, button, clicks, modifiers, why=why)
+
+
+async def browser_hover(x: float | None = None, y: float | None = None, ref: int | None = None, why: str = "") -> dict:
+    """Move the mouse over an element (ref) or a point (x, y in CSS px), e.g. to open a menu that opens on hover; returns the page after.
+
+    x: from the left of the viewport
+    y: from the top of the viewport
+    ref: an element's number instead of a point
+    why: one line on why you're doing this (shown to whoever watches the browser)
+    """
+    return await _b().hover(x, y, ref, why=why)
+
+
+async def browser_drag(x0: float, y0: float, x1: float, y1: float, why: str = "") -> dict:
+    """Drag with the mouse from one point to another (CSS px of the viewport): sliders, maps, reordering.
+
+    x0: start, from the left
+    y0: start, from the top
+    x1: end, from the left
+    y1: end, from the top
+    why: one line on why you're doing this (shown to whoever watches the browser)
+    """
+    return await _b().drag(x0, y0, x1, y1, why=why)
+
+
+async def browser_scroll(direction: str = "down", amount: int = 3, x: float | None = None, y: float | None = None,
+                         ref: int | None = None, why: str = "") -> dict:
+    """Scroll with the mouse wheel at a point (default: the middle of the viewport), which scrolls whatever is under it (a list, a chat pane), or bring an element (ref) into view. Returns the page, the scroll position and whether the page is at its end.
+
+    direction: down, up, left or right
+    amount: wheel notches (about 100 px each)
+    x: where, from the left of the viewport
+    y: where, from the top of the viewport
+    ref: an element to scroll into view instead
+    why: one line on why you're doing this (shown to whoever watches the browser)
+    """
+    return await _b().scroll(direction, amount, x, y, ref, why=why)
+
+
+async def browser_key(keys: str, repeat: int = 1, why: str = "") -> dict:
+    """Press keys: space-separated chords such as "Escape", "Tab Tab Enter", "cmd+a Backspace", "ArrowDown", "shift+Tab", "PageDown". They go to whatever has focus.
+
+    keys: the chords, in order
+    repeat: how many times to press them all
+    why: one line on why you're doing this (shown to whoever watches the browser)
+    """
+    return await _b().key(keys, repeat, why=why)
+
+
+async def browser_type(text: str, ref: int | None = None, submit: bool = False, why: str = "") -> dict:
+    """Type text into an element from the snapshot, or without a ref into whatever has focus (e.g. after browser_click_at on a field). Not for credentials: use browser_fill_login.
+
     text: what to type
+    ref: the element's number (omit to type where the focus is)
     submit: press Enter afterwards
+    why: one line on why you're doing this (shown to whoever watches the browser)
     """
-    return await _b().type(ref, text, submit)
+    return await _b().type(ref, text, submit, why=why)
 
 
-async def browser_screenshot() -> dict:
-    """Take a screenshot of the page; returns the PNG's path."""
-    return await _b().screenshot()
+async def browser_select(ref: int, value: str, why: str = "") -> dict:
+    """Pick an option of a <select> (a combobox in the snapshot) by its value or visible text; with no match, returns the options. Custom dropdowns are clicked open instead, their options then appear in the snapshot.
+
+    ref: the select's number
+    value: the option's text or value
+    why: one line on why you're doing this (shown to whoever watches the browser)
+    """
+    return await _b().select(ref, value, why=why)
+
+
+async def browser_upload(paths: list[str], ref: int | None = None, why: str = "") -> dict:
+    """Upload workspace files: into a file input (ref), or, after clicking a page's upload button, into the file chooser it opened (no ref).
+
+    paths: workspace-relative paths of the files
+    ref: the file input's number, if the snapshot lists it
+    why: one line on why you're doing this (shown to whoever watches the browser)
+    """
+    return await _b().upload(paths, ref, why=why)
+
+
+async def browser_back(why: str = "") -> dict:
+    """Go back to the previous page in this tab.
+
+    why: one line on why you're doing this (shown to whoever watches the browser)
+    """
+    return await _b().back(why=why)
+
+
+async def browser_forward(why: str = "") -> dict:
+    """Go forward again in this tab.
+
+    why: one line on why you're doing this (shown to whoever watches the browser)
+    """
+    return await _b().forward(why=why)
+
+
+async def browser_reload(why: str = "") -> dict:
+    """Reload the current page.
+
+    why: one line on why you're doing this (shown to whoever watches the browser)
+    """
+    return await _b().reload(why=why)
+
+
+async def browser_wait(seconds: float = 2, text: str = "") -> dict:
+    """Wait for the page (up to 10 seconds), or until some text appears on it; returns the page.
+
+    seconds: how long at most
+    text: return as soon as the page shows this text
+    """
+    return await _b().wait(seconds, text)
+
+
+async def browser_dialog(accept: bool = True, text: str = "") -> dict:
+    """Answer a JavaScript dialog (alert, confirm, prompt) that blocks the page; tools say when one is open.
+
+    accept: OK (true) or Cancel (false)
+    text: what to type into a prompt
+    """
+    return await _b().dialog(accept, text)
+
+
+async def browser_screenshot(scale: float = 1.0, region: list[int] | None = None, png: bool = False) -> dict:
+    """Take a screenshot of the viewport (or a region of it, zoomed in); returns the image's path. x,y in the image divided by scale (plus origin, for a region) = the CSS px coordinates for browser_click_at and friends.
+
+    scale: image pixels per CSS px (below 1 for a smaller image)
+    region: [x0, y0, x1, y1] in CSS px of the viewport, to zoom in on
+    png: PNG instead of JPEG
+    """
+    return await _b().screenshot(scale, region, png)
 
 
 async def browser_fill_login(site: str) -> dict:
@@ -1260,17 +2478,27 @@ async def browser_fill_login(site: str) -> dict:
     return await _b().fill_login(site)
 
 
+async def browser_ask_human(reason: str, minutes: int = 10) -> dict:
+    """When a step needs a person (a CAPTCHA, a 2FA prompt, a choice only they can make), ask them to do it in this browser. They see it live on their phone and hand it back; this waits for them, then returns done, cancelled or timeout (with their note, if any) and the page. Say exactly what they should do.
+
+    reason: what the person should do, exactly
+    minutes: how long to wait for them
+    """
+    return await _b().ask_human(reason, minutes)
+
+
 async def browser_tabs() -> list:
     """List the open tabs: id, URL, title and which one is current."""
     return await _b().tabs()
 
 
-async def browser_new_tab(url: str) -> dict:
+async def browser_new_tab(url: str, why: str = "") -> dict:
     """Open a URL in a new tab and make it current.
 
     url: the address
+    why: one line on why you're doing this (shown to whoever watches the browser)
     """
-    return await _b().new_tab(url)
+    return await _b().new_tab(url, why=why)
 
 
 async def browser_switch_tab(tab_id: str) -> dict:
@@ -1294,6 +2522,8 @@ async def browser_close() -> dict:
     return await _b().close()
 
 
-TOOLS = (request_browser, request_login, request_site, browser_open, browser_snapshot, browser_click, browser_type,
-         browser_screenshot, browser_fill_login, browser_tabs, browser_new_tab, browser_switch_tab, browser_close_tab,
-         browser_close)
+TOOLS = (request_browser, request_login, request_site, browser_open, browser_snapshot, browser_find, browser_text,
+         browser_click, browser_click_at, browser_hover, browser_drag, browser_scroll, browser_key, browser_type,
+         browser_select, browser_upload, browser_back, browser_forward, browser_reload, browser_wait, browser_dialog,
+         browser_screenshot, browser_fill_login, browser_ask_human, browser_tabs, browser_new_tab, browser_switch_tab,
+         browser_close_tab, browser_close)

@@ -82,7 +82,7 @@ GRANTED = ("once", "session", "always")
 @dataclass
 class Approval:
     id: str
-    kind: str  # connect | secret | serve | unlock | device | browser | browser_login | browser_site | browser_host | browser_login_retry
+    kind: str  # connect | secret | serve | unlock | device | browser | browser_login | browser_site | browser_host | browser_login_retry | browser_human
     session: str
     details: dict[str, Any]
     reason: str = ""
@@ -91,6 +91,7 @@ class Approval:
     decided_by: str | None = None
     decided: float | None = None
     expires: float | None = None      # when the grant ends (decided with a ttl)
+    note: str | None = None           # what the approver said with the decision, for the agent
 
     def public(self) -> dict[str, Any]:
         return asdict(self)
@@ -291,9 +292,11 @@ class Approvals:
                 pw[i] = 0
 
     def decide(self, approval_id: str, decision: str, by: str = "local",
-               password: bytearray | str | None = None, ttl: float | None = None) -> Approval:
+               password: bytearray | str | None = None, ttl: float | None = None,
+               note: str | None = None) -> Approval:
         """Decide an approval. One that lists secrets to unlock needs ``password`` to be allowed.
-        ``ttl``: a once or session grant ends after that many seconds."""
+        ``ttl``: a once or session grant ends after that many seconds. ``note``: a word from the
+        approver for the agent (e.g. how a hand-off went)."""
         if decision not in DECISIONS:
             raise ValueError(f"decision must be one of {DECISIONS}")
         if ttl is not None and (decision not in ("once", "session") or not ttl > 0):
@@ -311,6 +314,8 @@ class Approvals:
         elif isinstance(password, bytearray):
             password[:] = bytes(len(password))
         approval.status, approval.decided_by, approval.decided = decision, by, time.time()
+        if note:
+            approval.note = str(note)[:2000]
         if ttl is not None:
             approval.expires = approval.decided + ttl
         if decision in ("session", "always"):
@@ -335,6 +340,8 @@ class Approvals:
         if approval.kind == "browser_site":
             if persist:
                 self._save("browser_sites", d["site"])
+            return
+        if approval.kind == "browser_human":  # a hand-off: the decision says how it went, nothing is granted
             return
         grant = Grant("once" if once else approval.status, approval.id, approval.expires)
         if approval.kind == "serve":
