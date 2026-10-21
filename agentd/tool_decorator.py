@@ -101,6 +101,10 @@ class ToolSet:
 
 GLOBAL_TOOLS = ToolSet(FUNCTION_REGISTRY, SCHEMA_REGISTRY)
 
+# The executor whose sandbox is calling a tool, while its bridge runs the call
+# (None for a call that didn't come through a sandbox's bridge).
+CALLER: contextvars.ContextVar[Any] = contextvars.ContextVar("agentd_caller", default=None)
+
 
 def tool(func: Callable) -> Callable:
     """

@@ -326,8 +326,11 @@ Differences from the plan above:
   HTTP/1.1 clients get HTTP/1.1 upstream.
 - Blocked HTTPS/HTTP connections get a 403 explaining why (TLS terminated
   with the session CA just for that), not a bare reset.
-- `request_access` grants apply to the most recently started session (the
-  bridge doesn't know which sandbox called).
+- `request_access` and `list_secrets` act for the sandbox that called them:
+  each sandbox's bridge socket belongs to its executor, so a request is filed
+  and granted for that sandbox's egress session only, also when several
+  sandboxes share one `Approvals`. A call that didn't come through a sandbox's
+  bridge is refused when there is more than one session.
 - Verified: native libkrun (macOS), libkrun in Colima, native Linux libkrun
   (in the Colima VM as a Linux host); Docker stays without network.
 

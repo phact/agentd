@@ -1182,6 +1182,8 @@ async def setup_skills_directory(
             bridge_address = bridge.start_in_thread()
         if bridge_cache is not None:
             bridge_cache['bridge'] = bridge
+    if executor is not None:
+        bridge.caller = executor  # tools called through this socket know which sandbox asked
 
     # 1) Collect tools from each MCP server
     if mcp_servers:

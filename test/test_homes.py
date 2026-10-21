@@ -176,3 +176,58 @@ def test_two_homes_in_one_process(krun, caplog):
 
     with homes() as (ha, hb), workdir() as wa, workdir() as wb:
         asyncio.run(go(ha, hb, Path(wa).resolve(), Path(wb).resolve()))
+
+
+def test_request_access_goes_to_the_calling_sandbox(krun):
+    """Two sandboxes at once with one Approvals: each request_access is filed and
+    granted for the sandbox that called it (its bridge says which), not the one
+    started last."""
+    from agentd.egress import Egress
+    from agentd.egress.approvals import Approvals, enable_access_skill
+    from agentd.ptc import setup_skills_directory
+    from agentd.sandbox.executor import KrunExecutor
+    from agentd.tool_decorator import ToolSet
+
+    async def go(home, wa, wb):
+        approvals = Approvals(home=home, hold=0.3)
+        tools = ToolSet()
+        enable_access_skill(approvals, tools=tools)
+        bridges = []
+        ex_a = KrunExecutor(**krun, home=home, egress=Egress(fnox=False, home=home, approvals=approvals),
+                            tools=tools, mem_mib=1024)
+        ex_b = KrunExecutor(**krun, home=home, egress=Egress(fnox=False, home=home, approvals=approvals),
+                            tools=tools, mem_mib=1024)
+        try:
+            ids = {}
+            for ex, ws in ((ex_a, wa), (ex_b, wb)):
+                await ex.execute_bash_async("true", ws)  # both running before either asks
+            for ex, ws, host in ((ex_a, wa, "a.example"), (ex_b, wb, "b.example")):
+                cache = {}
+                await setup_skills_directory(ws / "skills", None, {}, bridge_socket_path=ex.bridge_socket_path,
+                                             bridge_cache=cache, executor=ex)
+                bridges.append(cache["bridge"])
+            for ex, ws, host in ((ex_a, wa, "a.example"), (ex_b, wb, "b.example")):
+                code = (f"from lib.tools import request_access; import json; "
+                        f"print(json.dumps(request_access(host={host!r}, reason='x')))")
+                out, rc = await ex.execute_bash_async(f"echo {json.dumps(code)} | skills exec", ws)
+                assert rc == 0, out
+                ids[ex] = json.loads(out.splitlines()[-1])["id"]
+            sa, sb = ex_a.session._egress.session, ex_b.session._egress.session
+            assert approvals.items[ids[ex_a]].session == sa and approvals.items[ids[ex_b]].session == sb
+            for ex in (ex_a, ex_b):
+                approvals.decide(ids[ex], "session")
+            allowed = {s: {a.host for a in approvals._sessions[s][1].allows} for s in (sa, sb)}
+            assert "a.example" in allowed[sa] and "a.example" not in allowed[sb]
+            assert "b.example" in allowed[sb] and "b.example" not in allowed[sa]
+
+            # Not through a sandbox's bridge, with two sessions: refused rather than guessed.
+            with pytest.raises(RuntimeError, match="several sandboxes"):
+                await tools.functions["request_access"](host="c.example", reason="x")
+        finally:
+            for bridge in bridges:
+                bridge.stop_thread()
+            for ex in (ex_a, ex_b):
+                await asyncio.to_thread(ex.close)
+
+    with homes(1) as (home,), workdir() as wa, workdir() as wb:
+        asyncio.run(go(home, Path(wa).resolve(), Path(wb).resolve()))

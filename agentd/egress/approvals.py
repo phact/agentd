@@ -571,9 +571,26 @@ def _approvals() -> Approvals:
     return a
 
 
+def _calling_session(approvals: Approvals) -> tuple[str, Any]:
+    """(id, EgressSession) of the sandbox calling a skill: the one its bridge names
+    (tool_decorator.CALLER), else the only session; ("", None) if it has none."""
+    from agentd.tool_decorator import CALLER
+
+    caller = CALLER.get()
+    if caller is not None:
+        egress = getattr(getattr(caller, "session", None), "_egress", None)
+        if egress is not None and egress.session in approvals._sessions:
+            return egress.session, egress
+        return "", None
+    if len(approvals._sessions) > 1:
+        raise RuntimeError("several sandboxes use these approvals and this call didn't come through one's bridge")
+    for session, (egress, _) in approvals._sessions.items():
+        return session, egress
+    return "", None
+
+
 def _current_egress():
-    sessions = list(_approvals()._sessions.values())
-    return sessions[-1][0] if sessions else None
+    return _calling_session(_approvals())[1]
 
 
 async def list_secrets() -> list:
@@ -597,9 +614,9 @@ async def request_access(host: str, reason: str, port: int = 443, secret: str = 
     path: the URL path the secret is needed for (e.g. /repos/me/app/pulls)
     """
     approvals = _approvals()
-    sessions = list(approvals._sessions)
-    session = sessions[-1] if sessions else ""
-    egress = _current_egress()
+    session, egress = _calling_session(approvals)
+    if not session:
+        raise ValueError("this sandbox has no network through agentd's egress, so there is nothing to grant")
     if secret and egress is not None and secret not in egress.placeholders:
         raise ValueError(f"no secret named {secret!r} here; list_secrets shows the ones you can ask for")
     if secret:

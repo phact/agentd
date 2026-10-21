@@ -18,6 +18,7 @@ from typing import Any
 
 from aiohttp import web
 from agentd.secrets import scrub  # results to sandboxes never carry host secrets
+from agentd.tool_decorator import CALLER
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,7 @@ class MCPBridge:
         self.socket_path = Path(socket_path)
         self.servers: dict[str, Any] = {}  # tool_name -> server connection
         self.local_tools: dict[str, callable] = {}  # tool_name -> function
+        self.caller: Any = None  # the executor whose sandbox this socket serves (tool_decorator.CALLER)
         self._runner: web.AppRunner | None = None
         self._site: web.UnixSite | None = None
         self._thread: threading.Thread | None = None
@@ -191,9 +193,13 @@ class MCPBridge:
         if tool_name in self.local_tools:
             try:
                 func = self.local_tools[tool_name]
-                result = func(**args)
-                if asyncio.iscoroutine(result):
-                    result = await result
+                token = CALLER.set(self.caller)
+                try:
+                    result = func(**args)
+                    if asyncio.iscoroutine(result):
+                        result = await result
+                finally:
+                    CALLER.reset(token)
                 return web.json_response(scrub(result))
             except Exception as e:
                 logger.error(f"Local tool call failed: {e}")
