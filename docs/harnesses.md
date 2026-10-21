@@ -61,5 +61,5 @@ Real credentials never enter the sandbox. Inside it, each harness talks to a san
 | Claude Code, PTC with `claude-*` | `ANTHROPIC_API_KEY`, else your Claude Code login (macOS Keychain / `~/.claude/.credentials.json`) |
 | Codex | `OPENAI_API_KEY`, else your Codex ChatGPT login (`~/.codex/auth.json`) |
 
-Subscription tokens are only read, never refreshed by agentd (refreshing would log out your own CLI); run the CLI on the host to refresh them. Codex's ChatGPT mode only talks to `https://chatgpt.com`, so inside the sandbox agentd serves that hostname over TLS with a certificate from a local agentd CA (`~/.agentd/ca`) that only sandboxes trust.
+Subscription tokens are only read, never refreshed by agentd itself (refreshing would log out your own CLI). When the Claude login is about to expire, agentd runs a one-word `claude -p` on the host (haiku, no tools, no saved session) so Claude Code renews its own login, then reads it again; for Codex, run `codex` on the host. Codex's ChatGPT mode only talks to `https://chatgpt.com`, so inside the sandbox agentd serves that hostname over TLS with a certificate from a local agentd CA (`~/.agentd/ca`) that only sandboxes trust.
 

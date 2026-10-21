@@ -19,7 +19,9 @@ Credential sources:
 
 Subscription tokens are re-read from the host's store when they change or
 near expiry; the proxy never refreshes them itself, because refresh tokens
-rotate and doing so would log out the host's own CLI.
+rotate and doing so would log out the host's own CLI. Near expiry, the Claude
+login is renewed by running a tiny ``claude -p`` on the host: Claude Code
+refreshes its own login and saves it, and agentd reads it again.
 """
 from __future__ import annotations
 
@@ -27,8 +29,10 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,15 +73,30 @@ class ApiKeyCredentials:
 
 
 class ClaudeKeychainCredentials:
-    """Claude Code subscription OAuth token, read from the host's store."""
+    """Claude Code subscription OAuth token, read from the host's store.
+
+    When the token is within ``REFRESH_MARGIN_S`` of expiring, agentd runs
+    ``RENEW_ARGV`` (a one-word ``claude -p`` on the host, at most once every
+    ``RENEW_EVERY_S``) so Claude Code renews its login, then reads it again. A
+    token that still works is used meanwhile; an expired one waits for it.
+    """
 
     SERVICE = "Claude Code-credentials"
     REFRESH_MARGIN_S = 300
+    RENEW_EVERY_S = 60
+    RENEW_TIMEOUT_S = 120
+    RENEW_ARGV = ("-p", "Reply with just: ok", "--model", "haiku", "--max-turns", "1", "--tools", "",
+                  "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "")
+    # So the CLI uses its login, not a key or another endpoint.
+    RENEW_UNSET = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN")
 
     def __init__(self) -> None:
         self._token: str | None = None
         self._expires_at = 0.0
         self._lock = asyncio.Lock()
+        self._renewing: asyncio.Task | None = None
+        self._renewed_at = 0.0
+        self.renewals = 0  # times the host CLI was run
 
     async def apply(self, headers: dict[str, str]) -> None:
         token = await self._current_token()
@@ -87,15 +106,55 @@ class ClaudeKeychainCredentials:
             betas.append(OAUTH_BETA)
         headers["anthropic-beta"] = ",".join(betas)
 
+    def _expiring(self) -> bool:
+        return self._token is None or time.time() > self._expires_at - self.REFRESH_MARGIN_S
+
     async def _current_token(self) -> str:
         async with self._lock:
-            if self._token is None or time.time() > self._expires_at - self.REFRESH_MARGIN_S:
+            if self._expiring():
                 self._token, self._expires_at = await asyncio.to_thread(self._read)
-            if time.time() >= self._expires_at:
-                raise CredentialError(
-                    "Claude Code OAuth token has expired; run `claude` on the host to refresh it"
-                )
-            return self._token
+            if self._expiring() and self._renewing is None and time.time() - self._renewed_at >= self.RENEW_EVERY_S:
+                self._renewed_at = time.time()
+                self._renewing = asyncio.ensure_future(self._renew())
+            renewing = self._renewing
+        if renewing is not None and time.time() >= self._expires_at:
+            await asyncio.shield(renewing)
+        if time.time() >= self._expires_at:
+            raise CredentialError(
+                "Claude Code OAuth token has expired; run `claude` on the host to refresh it"
+            )
+        return self._token
+
+    async def _renew(self) -> None:
+        """Run the host's ``claude`` so it renews its login, then read it again."""
+        try:
+            claude = host_claude()
+            if claude is None:
+                logger.warning("Claude login expires soon and there is no `claude` on the host to renew it")
+                return
+            env = {k: v for k, v in os.environ.items() if k not in self.RENEW_UNSET}
+            logger.info("Claude login expires soon; running %s to renew it", claude)
+            self.renewals += 1
+            proc = await asyncio.create_subprocess_exec(
+                claude, *self.RENEW_ARGV, cwd=tempfile.gettempdir(), env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            try:
+                _, err = await asyncio.wait_for(proc.communicate(), self.RENEW_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                logger.warning("claude didn't renew the login within %ss", self.RENEW_TIMEOUT_S)
+            else:
+                if proc.returncode:
+                    logger.warning("claude exited %s renewing the login: %s", proc.returncode,
+                                   err.decode(errors="replace").strip()[-500:])
+            token, expires_at = await asyncio.to_thread(self._read)
+            async with self._lock:
+                self._token, self._expires_at = token, expires_at
+        except Exception:  # noqa: BLE001
+            logger.exception("renewing the Claude login failed")
+        finally:
+            self._renewing = None
 
     @staticmethod
     def credentials_file() -> Path:
@@ -129,6 +188,15 @@ class ClaudeKeychainCredentials:
 
 # The name predates Linux support: it reads the Keychain on macOS, else the file.
 ClaudeCodeCredentials = ClaudeKeychainCredentials
+
+
+def host_claude() -> str | None:
+    """The host's ``claude`` CLI (on PATH, or where its installer puts it)."""
+    found = shutil.which("claude")
+    if found:
+        return found
+    default = Path.home() / ".local" / "bin" / "claude"
+    return str(default) if os.access(default, os.X_OK) else None
 
 
 class BearerCredentials:
