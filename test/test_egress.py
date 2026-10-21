@@ -182,6 +182,7 @@ def test_proxy_injects_refuses_scrubs_and_streams(monkeypatch, tmp_path):
         seen = []
         runner, port, test_ca = await _upstream(seen)
         monkeypatch.setattr(px, "_UPSTREAM_CA", test_ca.pem.decode())
+        monkeypatch.setattr(px, "_LOCAL_UPSTREAMS", True)
         sock = Path(tempfile.mkdtemp(dir="/tmp", prefix="eg-")) / "streams.sock"
         ph = pol.make_placeholder(REAL)
         rules = [SecretRule("TOKEN", "localhost", methods=("GET", "PUT"), paths=("/ok/**",), port=port)]
@@ -238,6 +239,7 @@ def test_proxy_scrubs_chunked_split_secrets(monkeypatch, tmp_path):
         seen = []
         runner, port, test_ca = await _upstream(seen)
         monkeypatch.setattr(px, "_UPSTREAM_CA", test_ca.pem.decode())
+        monkeypatch.setattr(px, "_LOCAL_UPSTREAMS", True)
         sock = Path(tempfile.mkdtemp(dir="/tmp", prefix="eg-")) / "streams.sock"
         ph = pol.make_placeholder(REAL)
         ca = SessionCA()
@@ -311,3 +313,88 @@ def test_live_sandbox_egress(backend, tmp_path):
             assert "SSH-2.0" in out
     finally:
         shutil.rmtree(ws, ignore_errors=True)
+
+
+def _lan_address() -> str | None:
+    """This machine's address on its LAN (no packet is sent)."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("10.255.255.255", 1))
+            return s.getsockname()[0]
+        except OSError:
+            return None
+
+
+def test_on_this_host():
+    lan = _lan_address()
+    for addr in [("127.0.0.1", 0), ("127.0.0.2", 0), ("0.0.0.0", 0), ("::1", 0, 0, 0), ("::", 0, 0, 0),
+                 ("::ffff:127.0.0.1", 0, 0, 0)] + ([(lan, 0)] if lan else []):
+        assert px.on_this_host(addr), addr
+    for addr in [("8.8.8.8", 0), ("10.211.0.2", 0), ("2001:4860:4860::8888", 0, 0, 0)]:
+        assert not px.on_this_host(addr), addr
+
+
+@pytest.mark.parametrize("backend", ["krun", "krun-colima"])
+def test_sandbox_cant_reach_this_machine(backend, tmp_path):
+    """Whatever the allowlist says, a sandbox can't connect to the machine agentd
+    runs on (where agentd and the app around it listen): not its own addresses,
+    not a name that resolves to its loopback; and nobody is asked about it."""
+    import socket
+    import socketserver
+    import threading
+
+    from agentd.egress import Egress
+    from agentd.egress.approvals import Approvals
+    from agentd.sandbox.executor import KrunExecutor, colima_available, krun_available
+    from test.test_sandbox import workdir
+
+    if not {"krun": krun_available, "krun-colima": colima_available}[backend]():
+        pytest.skip(f"{backend} is not set up")
+    lan = _lan_address()
+    if lan is None:
+        pytest.skip("no LAN address")
+    try:
+        loopback_name = {a[4][0] for a in socket.getaddrinfo("localtest.me", 80)} <= {"127.0.0.1", "::1"}
+    except OSError:
+        loopback_name = False
+
+    hits = []
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            hits.append(self.client_address)
+            self.request.sendall(self.request.recv(10))
+
+    server = socketserver.ThreadingTCPServer(("0.0.0.0", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    approvals = Approvals(home=tmp_path / "home", hold=0.3)
+    egress = Egress(allow=(f"{lan}:{port}", f"localtest.me:{port}", "localtest.me"), audit=tmp_path / "audit.jsonl")
+    try:
+        with workdir() as ws, KrunExecutor(egress=egress, approvals=approvals,
+                                           colima=True if backend == "krun-colima" else None) as ex:
+            def connect(host, p):
+                code = (f"import socket; s = socket.create_connection(({host!r}, {p}), 10); s.sendall(b'x'); "
+                        "print('got', s.recv(10))")
+                out, _ = ex.execute_bash(f'python3 -c "{code}"', ws)
+                return out
+
+            out = connect(lan, port)  # allowed by the allowlist
+            assert "got b'x'" not in out, out
+            assert "got b'x'" not in connect(lan, 22)  # not allowed: refused without asking
+            if loopback_name:
+                assert "got b'x'" not in connect("localtest.me", port)
+                out, _ = ex.execute_bash("curl -sS -m 10 http://localtest.me/", ws)
+                assert "the machine agentd runs on" in json.loads(out)["error"]["message"], out
+        assert hits == [], "a connection reached this machine"
+        assert approvals.list() == [], "nobody is asked"
+        refused = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
+        refused = [e for e in refused if e.get("reason") == "this host"]
+        assert {(e.get("host") or e["ip"], e["port"]) for e in refused} >= {(lan, port), (lan, 22)}
+        if loopback_name:
+            assert {("localtest.me", port), ("localtest.me", 80)} <= {(e.get("host"), e["port"]) for e in refused}
+    finally:
+        server.shutdown()
+        server.server_close()

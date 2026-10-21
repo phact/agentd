@@ -17,6 +17,11 @@ destination (``host`` when the guest resolved a name, ``dst`` / ``port``).
   * **deny**: closed. With approvals, first held while an approver decides
     (agentd.egress.approvals).
 
+Nothing reaches this machine itself (loopback, its own addresses), whatever
+the allowlist or an approval says: that is where agentd and the app around it
+listen. A name is resolved once, after the decision (a denied name is never
+looked up), and the connection goes to the addresses checked.
+
 Every decision goes to the audit log (never header values or bodies). What
 an approval let through is also reported to the approvals (``grant.used``),
 once per connection and grant.
@@ -24,8 +29,11 @@ once per connection and grant.
 from __future__ import annotations
 
 import asyncio
+import errno
+import ipaddress
 import json
 import logging
+import socket
 import ssl
 import time
 from pathlib import Path
@@ -40,6 +48,7 @@ logger = logging.getLogger(__name__)
 
 _CHUNK = 64 * 1024
 _UPSTREAM_CA: str | None = None
+_LOCAL_UPSTREAMS = False  # tests: reach a local test server
 RETRY_AFTER = 30  # seconds, in a pending approval's 403
 ACCEPT = b"\x01"  # to agentd-net: let the guest's bytes flow (closing instead refuses)
 
@@ -101,11 +110,57 @@ class Scrubber:
         return value
 
 
+def on_this_host(sockaddr: tuple) -> bool:
+    """Whether connecting to ``sockaddr`` (from getaddrinfo) reaches this
+    machine: loopback, unspecified, or an address of its own (it can be bound)."""
+    try:
+        ip = ipaddress.ip_address(sockaddr[0].split("%", 1)[0])
+    except ValueError:
+        return True
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+        sockaddr = (str(ip), 0)
+    if ip.is_loopback or ip.is_unspecified:
+        return True
+    with socket.socket(socket.AF_INET if ip.version == 4 else socket.AF_INET6, socket.SOCK_DGRAM) as s:
+        try:
+            s.bind((sockaddr[0], 0, *sockaddr[2:]))
+        except OSError as e:
+            return e.errno != errno.EADDRNOTAVAIL
+    return True
+
+
+async def resolve(name: str, port: int, *, numeric: bool = False) -> list[tuple]:
+    """The addresses to connect to for ``name`` (only IP literals if ``numeric``)."""
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(
+            name, port, type=socket.SOCK_STREAM, flags=socket.AI_NUMERICHOST if numeric else 0)
+    except (socket.gaierror, UnicodeError):
+        return []
+    return list(dict.fromkeys(info[4] for info in infos))
+
+
+def _local_name(host: str | None) -> bool:
+    return bool(host) and (host.lower().rstrip(".") == "localhost" or host.lower().rstrip(".").endswith(".localhost"))
+
+
+async def _open(addrs: list[tuple], port: int, **kwargs):
+    """Connect to the first of ``addrs`` that answers."""
+    error: Exception = OSError(f"no address to connect to on port {port}")
+    for addr in addrs:
+        try:
+            return await asyncio.wait_for(asyncio.open_connection(addr[0], port, **kwargs), 15)
+        except (OSError, asyncio.TimeoutError) as e:
+            error = e
+    raise error
+
+
 class Conn:
     """One sandbox connection: where it goes, and the grants already reported for it."""
 
     def __init__(self, host: str | None, ip: str, port: int):
         self.host, self.ip, self.port = host, ip, port
+        self.addrs: list[tuple] = []  # what the name resolved to (checked), once allowed
         self.via: tuple[Grant, dict] | None = None  # the grant that let it through, reported with its first request
         self.reported: set[tuple] = set()
 
@@ -236,6 +291,10 @@ class EgressProxy:
             header = json.loads(await asyncio.wait_for(reader.readline(), 10))
             host, ip, port = header.get("host"), header.get("dst", ""), int(header.get("port", 0))
             conn = Conn(host, ip, port)
+            if not _LOCAL_UPSTREAMS and (_local_name(host) or any(
+                    on_this_host(a) for a in await resolve(host or ip, port, numeric=True))):
+                await self._this_host(reader, writer, host, ip, port)
+                return
             decision, entry = self.policy.match(host, ip, port)
             approval_id, approval_status = None, None
             if decision == "deny" and self.ask is not None:
@@ -248,11 +307,16 @@ class EgressProxy:
                         conn.via = (Grant("once", approval_id), {"host": host or ip, "ports": [port]})
             if entry is not None and entry.grant is not None:
                 conn.via = (entry.grant, entry.summary())
+            if decision in ("pass", "intercept"):
+                conn.addrs = await resolve(host or ip, port)
+                if not _LOCAL_UPSTREAMS and any(on_this_host(a) for a in conn.addrs):
+                    await self._this_host(reader, writer, host, ip, port, approval_id)
+                    return
             self.audit(event="connect", host=host, ip=ip, port=port, decision=decision, approval=approval_id)
             if decision == "pass":
                 if conn.via is not None:  # nothing more to see: report it now
                     self.grant_used(conn, "connect", *conn.via)
-                await self._pass(reader, writer, host or ip, port)
+                await self._pass(reader, writer, conn)
             elif decision == "intercept":
                 await self._intercept(reader, writer, conn)
             else:
@@ -267,8 +331,16 @@ class EgressProxy:
             except Exception:
                 pass
 
+    async def _this_host(self, reader, writer, host: str | None, ip: str, port: int,
+                         approval_id: str | None = None) -> None:
+        """Refuse a connection to this machine, without asking anyone."""
+        self.audit(event="connect", host=host, ip=ip, port=port, decision="deny", reason="this host",
+                   approval=approval_id)
+        await self._explain(reader, writer, host, ip, port, None, message=(
+            f"agentd egress: {host or ip}:{port} is the machine agentd runs on; sandboxes can't connect to it"))
+
     async def _explain(self, reader, writer, host: str | None, ip: str, port: int, approval_id: str | None,
-                       approval_status: str | None = None) -> None:
+                       approval_status: str | None = None, *, message: str | None = None) -> None:
         """A refused HTTP(S) connection gets a 403 saying why (and about the
         pending approval) instead of a bare reset; other protocols are reset."""
         if not host or port not in (443, 80):
@@ -290,7 +362,7 @@ class EgressProxy:
             detail = {"host": host, "port": port}
             note = _approval(detail, approval_id, approval_status)
             body = json.dumps({"error": {"type": "agentd_egress", "message":
-                               f"agentd egress: {host}:{port} isn't allowed from this sandbox" + note,
+                               message or f"agentd egress: {host}:{port} isn't allowed from this sandbox" + note,
                                **detail}}).encode()
             writer.write(conn.send(h11.Response(status_code=403, headers=[
                 (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
@@ -299,9 +371,9 @@ class EgressProxy:
         except (ssl.SSLError, ConnectionError, OSError, asyncio.TimeoutError, h11.ProtocolError):
             pass
 
-    async def _pass(self, reader, writer, host: str, port: int) -> None:
+    async def _pass(self, reader, writer, conn: Conn) -> None:
         try:
-            up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(host, port), 15)
+            up_reader, up_writer = await _open(conn.addrs, conn.port)
         except (OSError, asyncio.TimeoutError):
             return  # closing without the accept byte resets the guest's connection
         writer.write(ACCEPT)
@@ -312,8 +384,8 @@ class EgressProxy:
         # Learn what the real server speaks first, then let the sandbox choose
         # among those; the upstream connection used matches the sandbox's choice.
         try:
-            up_reader, up_writer = await asyncio.wait_for(
-                asyncio.open_connection(host, port, ssl=upstream_context(("h2", "http/1.1")), server_hostname=host), 15)
+            up_reader, up_writer = await _open(
+                conn.addrs, port, ssl=upstream_context(("h2", "http/1.1")), server_hostname=host)
         except (OSError, asyncio.TimeoutError, ssl.SSLError) as e:
             self.audit(event="upstream_failed", host=host, port=port, error=str(e)[:200] or type(e).__name__)
             return
@@ -340,8 +412,8 @@ class EgressProxy:
             if upstream_h2:  # the sandbox wants HTTP/1.1: reconnect upstream to match
                 up_writer.close()
                 try:
-                    up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(
-                        host, port, ssl=upstream_context(("http/1.1",)), server_hostname=host), 15)
+                    up_reader, up_writer = await _open(
+                        conn.addrs, port, ssl=upstream_context(("http/1.1",)), server_hostname=host)
                 except (OSError, asyncio.TimeoutError, ssl.SSLError) as e:
                     self.audit(event="upstream_failed", host=host, port=port, error=str(e)[:200] or type(e).__name__)
                     return

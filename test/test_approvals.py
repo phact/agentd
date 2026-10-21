@@ -112,6 +112,7 @@ def test_proxy_holds_for_approvals(monkeypatch, tmp_path):
         seen = []
         runner, port, test_ca = await _upstream(seen)
         monkeypatch.setattr(px, "_UPSTREAM_CA", test_ca.pem.decode())
+        monkeypatch.setattr(px, "_LOCAL_UPSTREAMS", True)
         sock = Path(tempfile.mkdtemp(dir="/tmp", prefix="ap-")) / "s.sock"
         ph = pol.make_placeholder(REAL)
         ca = SessionCA()
@@ -449,6 +450,7 @@ def test_grants_used_are_reported(monkeypatch, tmp_path):
         seen = []
         runner, port, test_ca = await _upstream(seen)
         monkeypatch.setattr(px, "_UPSTREAM_CA", test_ca.pem.decode())
+        monkeypatch.setattr(px, "_LOCAL_UPSTREAMS", True)
         sock = Path(tempfile.mkdtemp(dir="/tmp", prefix="gu-")) / "s.sock"
         ph, other_ph = pol.make_placeholder(REAL), pol.make_placeholder("other-real-value")
         ca = SessionCA()
@@ -630,6 +632,7 @@ def test_grants_used_over_http2(monkeypatch, tmp_path):
         test_ca = SessionCA("test upstream CA")
         server, port = await _h2_upstream(test_ca)
         monkeypatch.setattr(px, "_UPSTREAM_CA", test_ca.pem.decode())
+        monkeypatch.setattr(px, "_LOCAL_UPSTREAMS", True)
         sock = Path(tempfile.mkdtemp(dir="/tmp", prefix="g2-")) / "s.sock"
         ph = pol.make_placeholder(REAL)
         ca = SessionCA()
