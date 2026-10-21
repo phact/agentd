@@ -9,6 +9,8 @@ no network, and the host holds the one connection to it, multiplexed (see
     stream to the host, which connects it to that endpoint's host target;
     there is no other way out. The host opened the connection, so it knows
     which sandbox every stream came from without tokens.
+  * ``dial()`` is the way in: a stream to a loopback port inside the sandbox
+    (a server the agent started), opened by the host only.
 
 Backends differ only in how they start that environment and reach sandboxd:
 
@@ -279,6 +281,15 @@ class Sandbox:
             "kind": "exec", "argv": argv, "cwd": cwd, "env": env or {},
             "user": None if user == "root" else user,
         })
+
+    async def dial(self, port: int, host: str = "127.0.0.1") -> Stream:
+        """A stream connected to ``host:port`` inside the sandbox (loopback
+        only). Raises ConnectionRefusedError if nothing accepts there."""
+        stream = await self._require_mux().open_stream({"kind": "dial", "tcp": [host, int(port)]})
+        refused = await stream.wait_accepted()
+        if refused is not None:
+            raise ConnectionRefusedError(refused.get("error") or f"dial {host}:{port} refused")
+        return stream
 
     # ------------------------------------------------------------------ #
     # Internals

@@ -20,9 +20,19 @@ locked asks with an approval of kind ``unlock``.
 Decisions (``agentd serve``: ``POST /v1/approvals/{id}``, or :meth:`decide`):
 ``once`` (the held request, or if none is held, the next matching one),
 ``session`` (until the sandbox stops), ``always``
-(persisted in ``~/.agentd/egress/allow.toml``: host allowances, secret rules
-and browser logins; not in the fnox config, whose contents are part of fnox's
-cache key, so editing it would re-lock every unlocked secret), or ``deny``.
+(persisted in ``~/.agentd/egress/allow.toml``: host allowances, secret rules,
+served ports and browser logins; not in the fnox config, whose contents are
+part of fnox's cache key, so editing it would re-lock every unlocked secret),
+or ``deny``. ``ttl`` (seconds) makes a once or session grant end sooner.
+:meth:`revoke` (``POST /v1/approvals/{id}/revoke``) ends a grant: its
+allowances and secret rules are gone, and a served port closes.
+
+``serve`` approvals (``{"name", "port", "host_port"}``) let the host reach a
+port in the sandbox (:mod:`agentd.sandbox.ports`); once and session both
+mean for as long as that listener is up.
+:meth:`save_serve` / :meth:`unsave_serve` change whether one is saved after
+the decision (a granted approval for it then reads "always" / "session"); the
+port served now is left alone.
 
 Each connection let through, or secret filled in, because of an approval is
 reported once per connection: a ``grant.used`` webhook event and the
@@ -32,6 +42,10 @@ reported once per connection: a ``grant.used`` webhook event and the
      "grant": {"approval": "apr_..." | null, "decision": "once" | "session" | "always",
                "rule": {"host", "ports"} | {"secret", "host", "header", "methods", "paths"}},
      "host": ..., "ip": ..., "port": ..., "method": ..., "path": ..., "secret": ...}
+
+and for a served port (``kind: "serve"``, rule ``{"name", "port"}``), each
+connection dialed into the sandbox: ``name``, ``port`` (the sandbox's),
+``host_port`` and ``peer``.
 
 ``approval`` is null for an "always" rule saved by an earlier run (the rule
 says which). ``method`` and ``path`` (no query) are there when the proxy sees
@@ -61,22 +75,36 @@ logger = logging.getLogger(__name__)
 
 ALLOW_FILE = DEFAULT_HOME / "egress" / "allow.toml"
 DECISIONS = ("once", "session", "always", "deny")
+GRANTED = ("once", "session", "always")
 
 
 @dataclass
 class Approval:
     id: str
-    kind: str  # connect | secret | unlock | device | browser | browser_login | browser_site | browser_host | browser_login_retry
+    kind: str  # connect | secret | serve | unlock | device | browser | browser_login | browser_site | browser_host | browser_login_retry
     session: str
     details: dict[str, Any]
     reason: str = ""
     created: float = field(default_factory=time.time)
-    status: str = "pending"           # pending | once | session | always | deny | expired
+    status: str = "pending"           # pending | once | session | always | deny | expired | revoked
     decided_by: str | None = None
     decided: float | None = None
+    expires: float | None = None      # when the grant ends (decided with a ttl)
 
     def public(self) -> dict[str, Any]:
         return asdict(self)
+
+
+class ServeDenied(PermissionError):
+    """Serving a sandbox port was denied (or its approval expired undecided)."""
+
+
+class ServePending(PermissionError):
+    """Serving a sandbox port waits on a human: ask again later."""
+
+    def __init__(self, approval_id: str):
+        super().__init__(f"serving waits on approval {approval_id}")
+        self.approval_id = approval_id
 
 
 class Approvals:
@@ -123,6 +151,10 @@ class Approvals:
         """Sites whose signed-in session the browser may use without asking ("always")."""
         return self._saved().get("browser_sites", [])
 
+    def saved_serves(self) -> list[str]:
+        """Sandbox ports the host may reach without asking ("always"), as ``name:port``."""
+        return self._saved().get("serve", [])
+
     def saved_rules(self) -> list[SecretRule]:
         """Secret rules approved "always" (``[[secret_rules]]``: secret, domain, header, methods, paths)."""
         rules = []
@@ -139,6 +171,16 @@ class Approvals:
         if value in saved.get(key, []):
             return
         saved.setdefault(key, []).append(value)
+        self._write(saved)
+
+    def _unsave(self, key: str, value: str | dict) -> None:
+        saved = self._saved()
+        if value not in saved.get(key, []):
+            return
+        saved[key] = [v for v in saved[key] if v != value]
+        self._write(saved)
+
+    def _write(self, saved: dict[str, list]) -> None:
         lists = [f"{k} = [" + ", ".join(json.dumps(s) for s in v) + "]\n"
                  for k, v in saved.items() if all(isinstance(s, str) for s in v)]
         tables = [f"\n[[{k}]]\n" + "".join(f"{f} = {json.dumps(x)}\n" for f, x in t.items())
@@ -244,10 +286,13 @@ class Approvals:
                 pw[i] = 0
 
     def decide(self, approval_id: str, decision: str, by: str = "local",
-               password: bytearray | str | None = None) -> Approval:
-        """Decide an approval. One that lists secrets to unlock needs ``password`` to be allowed."""
+               password: bytearray | str | None = None, ttl: float | None = None) -> Approval:
+        """Decide an approval. One that lists secrets to unlock needs ``password`` to be allowed.
+        ``ttl``: a once or session grant ends after that many seconds."""
         if decision not in DECISIONS:
             raise ValueError(f"decision must be one of {DECISIONS}")
+        if ttl is not None and (decision not in ("once", "session") or not ttl > 0):
+            raise ValueError("ttl is a number of seconds, for once or session")
         approval = self.items.get(approval_id)
         if approval is None:
             raise KeyError(approval_id)
@@ -261,6 +306,8 @@ class Approvals:
         elif isinstance(password, bytearray):
             password[:] = bytes(len(password))
         approval.status, approval.decided_by, approval.decided = decision, by, time.time()
+        if ttl is not None:
+            approval.expires = approval.decided + ttl
         if decision in ("session", "always"):
             self._grant(approval, persist=decision == "always")
         elif decision == "once" and not self._holding.get(approval_id):
@@ -284,8 +331,11 @@ class Approvals:
             if persist:
                 self._save("browser_sites", d["site"])
             return
-        grant = Grant("once" if once else approval.status, approval.id)
-        if approval.kind == "connect":
+        grant = Grant("once" if once else approval.status, approval.id, approval.expires)
+        if approval.kind == "serve":
+            if persist:
+                self._save("serve", f"{d['name']}:{d['port']}")
+        elif approval.kind == "connect":
             spec = f"{d.get('host') or d.get('ip')}:{d['port']}"
             for _, policy in targets:
                 (policy.once_allows if once else policy.allows).append(Allow.parse(spec, grant))
@@ -301,6 +351,79 @@ class Approvals:
             if persist:
                 self._save("secret_rules", {"secret": rule.secret, "domain": rule.domain, "header": rule.header,
                                             "methods": list(rule.methods), "paths": list(rule.paths)})
+
+    def revoke(self, approval_id: str, by: str = "local") -> Approval:
+        """End a grant: what it allowed is forgotten (and unsaved, for "always"),
+        and a port it served closes."""
+        approval = self.items.get(approval_id)
+        if approval is None:
+            raise KeyError(approval_id)
+        if approval.status not in GRANTED:
+            raise ValueError(f"approval {approval_id} is {approval.status}, not granted")
+        was, d = approval.status, approval.details
+        approval.status, approval.decided_by, approval.decided = "revoked", by, time.time()
+        for _, policy in self._sessions.values():
+            policy.drop(approval_id)
+        if was == "always":
+            if approval.kind == "connect":
+                self._unsave("allow", f"{d.get('host') or d.get('ip')}:{d['port']}")
+            elif approval.kind == "secret":
+                self._unsave("secret_rules", {"secret": d["secret"], "domain": d["host"],
+                                              "header": d.get("header", "authorization"),
+                                              "methods": [d["method"]] if d.get("method") else [],
+                                              "paths": [d["path"].split("?", 1)[0]] if d.get("path") else []})
+            elif approval.kind == "serve":
+                self._unsave("serve", f"{d['name']}:{d['port']}")
+        return approval
+
+    def live(self, grant: Grant) -> bool:
+        """Whether a grant still holds: not expired, and its approval not revoked."""
+        if not grant.live():
+            return False
+        if grant.approval is None:
+            return True
+        approval = self.items.get(grant.approval)
+        return approval is not None and approval.status in GRANTED
+
+    async def ask_serve(self, name: str, port: int, *, host_port: int | None = None, session: str = "",
+                        reason: str = "", timeout: float | None = None) -> Grant:
+        """A grant for the host to reach the sandbox's ``port`` as ``name``: a saved
+        "always", or an approval decided within ``timeout`` (default: the hold).
+        Raises :class:`ServeDenied`, or :class:`ServePending` (ask again later: the
+        same approval is waited on)."""
+        spec = f"{name}:{port}"
+        if spec in self.saved_serves():
+            return Grant("always")
+        approval = self.request("serve", session, {"name": name, "port": port, "host_port": host_port}, reason)
+        status = await self.wait(approval.id, timeout)
+        if status == "pending":
+            raise ServePending(approval.id)
+        if status not in GRANTED:
+            raise ServeDenied(f"serving {spec} was not allowed ({status}; approval {approval.id})")
+        return Grant(status, approval.id, self.items[approval.id].expires)
+
+    def save_serve(self, name: str, port: int) -> None:
+        """Keep host access to the sandbox's ``port`` as ``name`` across restarts,
+        as if it had been approved "always". Idempotent."""
+        self._save("serve", f"{name}:{port}")
+        for approval in self._serve_grants(name, port):
+            approval.status = "always"
+
+    def unsave_serve(self, name: str, port: int) -> None:
+        """Stop keeping it: drop ``name:port`` from the saved serves. What's served
+        now stays served (until unserved, or agentd restarts); only the next start
+        no longer has it. Idempotent; no error if it wasn't saved."""
+        self._unsave("serve", f"{name}:{port}")
+        for approval in self._serve_grants(name, port):
+            if approval.status == "always":
+                approval.status = "session"
+
+    def _serve_grants(self, name: str, port: int) -> list[Approval]:
+        """Granted serve approvals for ``name:port`` that haven't run out."""
+        now = time.time()
+        return [a for a in self.items.values()
+                if a.kind == "serve" and a.status in GRANTED and (a.expires is None or a.expires > now)
+                and a.details.get("name") == name and str(a.details.get("port")) == str(port)]
 
     def _expire_old(self) -> None:
         now = time.time()

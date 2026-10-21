@@ -1,8 +1,8 @@
 """Stream multiplexer for the host <-> sandbox connection.
 
 One persistent connection (the host-dialed vsock port) carries many
-independent byte streams: command execs opened by the host, and bridge /
-model-API connections opened from inside the sandbox. Same idea as yamux,
+independent byte streams: command execs and dials opened by the host, and
+bridge / model-API connections opened from inside the sandbox. Same idea as yamux,
 kept small and stdlib-only because this module runs on both sides (host
 agentd and ``sandboxd`` inside the microVM).
 
@@ -20,6 +20,8 @@ Frame types:
     EOF     sender will write no more on this stream (half close)
     CLOSE   stream finished; optional JSON payload (e.g. ``{"exit": 0}``)
     WINDOW  grant the peer ``u32`` more bytes of send credit on the stream
+    OPENED  the stream's target is ready (a ``dial`` connected); its opener
+            may wait for this, or for CLOSE with an error
 
 Flow control is credit based: each side may have at most ``WINDOW_SIZE``
 unacknowledged bytes in flight per stream, and the receiver returns credit
@@ -33,7 +35,7 @@ import json
 import struct
 from typing import Any, Awaitable, Callable
 
-HELLO, OPEN, DATA, EOF, CLOSE, WINDOW = range(1, 7)
+HELLO, OPEN, DATA, EOF, CLOSE, WINDOW, OPENED = range(1, 8)
 
 _HEADER = struct.Struct(">IBI")
 MAX_FRAME = 64 * 1024
@@ -61,6 +63,7 @@ class Stream:
         self._unacked = 0
         self._write_eof_sent = False
         self._closed = asyncio.Event()
+        self._accepted = asyncio.Event()
 
     # -- receiving -----------------------------------------------------
 
@@ -126,6 +129,22 @@ class Stream:
         except MuxClosed:
             pass
         self._finish(meta)
+
+    async def accept(self) -> None:
+        """Tell the opener the stream's target is ready (OPENED)."""
+        await self.mux._send(self.id, OPENED, b"")
+
+    async def wait_accepted(self) -> dict[str, Any] | None:
+        """Wait for the peer to accept the stream: None once it has, else the
+        CLOSE metadata it refused it with."""
+        accepted = asyncio.ensure_future(self._accepted.wait())
+        closed = asyncio.ensure_future(self._closed.wait())
+        try:
+            await asyncio.wait({accepted, closed}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            accepted.cancel()
+            closed.cancel()
+        return None if self._accepted.is_set() else (self.close_meta or {"error": "closed"})
 
     async def wait_closed(self) -> dict[str, Any] | None:
         """Wait for the peer (or us) to close; returns the CLOSE metadata."""
@@ -246,6 +265,8 @@ class Mux:
             stream._feed_eof()
         elif ftype == WINDOW:
             stream._grant(struct.unpack(">I", payload)[0])
+        elif ftype == OPENED:
+            stream._accepted.set()
         elif ftype == CLOSE:
             stream._finish(json.loads(payload) if payload else None)
 
@@ -308,13 +329,18 @@ async def pipe_reader_to_stream(reader: asyncio.StreamReader, stream: Stream) ->
 
 
 async def splice(stream: Stream, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-    """Bidirectionally connect a mux stream and a socket, then close both."""
+    """Bidirectionally connect a mux stream and a socket, then close both.
+
+    A peer that closes the stream (rather than half-closing it) ends the splice
+    once what it sent is written, even if the socket never says another word."""
+    from_socket = asyncio.ensure_future(pipe_reader_to_stream(reader, stream))
+    closed = asyncio.ensure_future(stream.wait_closed())
     try:
-        await asyncio.gather(
-            pipe_reader_to_stream(reader, stream),
-            pipe_stream_to_writer(stream, writer),
-        )
+        await pipe_stream_to_writer(stream, writer)
+        await asyncio.wait({from_socket, closed}, return_when=asyncio.FIRST_COMPLETED)
     finally:
+        from_socket.cancel()
+        closed.cancel()
         try:
             writer.close()
         except Exception:

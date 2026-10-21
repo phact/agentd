@@ -233,6 +233,7 @@ class Server:
         r.add_get("/v1/approvals", self.h_approvals)
         r.add_get("/v1/approvals/{id}", self.h_approval)
         r.add_post("/v1/approvals/{id}", self.h_decide)
+        r.add_post("/v1/approvals/{id}/revoke", self.h_revoke)
         r.add_get("/v1/legacy/claude-code", self.h_legacy_list)
         r.add_get("/v1/legacy/claude-code/{id}", self.h_legacy_transcript)
         return app
@@ -445,11 +446,24 @@ class Server:
             raise HTTPError(404, f"no approval {request.match_info['id']}", "not_found_error")
         return web.json_response(a.public())
 
-    async def h_decide(self, request: web.Request) -> web.Response:
+    def _approver(self, request: web.Request) -> str:
         who = request["who"]
         if who != LOCAL and who not in self.config.approvers:
             raise HTTPError(403, "only local callers and configured approvers can decide approvals",
                             "permission_error")
+        return who
+
+    async def h_revoke(self, request: web.Request) -> web.Response:
+        who, approval_id = self._approver(request), request.match_info["id"]
+        try:
+            return web.json_response(self._approvals().revoke(approval_id, by=who).public())
+        except KeyError:
+            raise HTTPError(404, f"no approval {approval_id}", "not_found_error") from None
+        except ValueError as e:
+            raise HTTPError(409, str(e), "invalid_request_error") from None
+
+    async def h_decide(self, request: web.Request) -> web.Response:
+        who = self._approver(request)
         body = await request.json()
         approvals, approval_id, decision = self._approvals(), request.match_info["id"], str(body.get("decision"))
         # The master password unlocks the approval's locked secrets in fnox; never stored or logged.
@@ -459,7 +473,9 @@ class Server:
             a = approvals.items.get(approval_id)
             if a is not None and decision != "deny" and a.details.get("unlock") and password is not None:
                 await asyncio.to_thread(approvals.unlock, approval_id, password)  # slow: a key derivation per secret
-            a = approvals.decide(approval_id, decision, by=who, password=password)
+            ttl = body.get("ttl")
+            a = approvals.decide(approval_id, decision, by=who, password=password,
+                                 ttl=float(ttl) if ttl is not None else None)
         except KeyError:
             raise HTTPError(404, f"no approval {approval_id}", "not_found_error") from None
         except ValueError as e:

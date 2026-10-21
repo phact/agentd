@@ -31,6 +31,7 @@ from agentd.sandbox.base import DEFAULT_HOME
 from agentd.sandbox.docker import DEFAULT_IMAGE
 from agentd.sandbox.krun import DEFAULT_LAUNCHER
 from agentd.sandbox.mux import MAX_FRAME
+from agentd.sandbox.ports import Ports
 from agentd.sandbox.session import DEFAULT_ROOTFS, SANDBOX_USER, SandboxSession
 
 __all__ = ["SandboxExecutor", "KrunExecutor", "DockerExecutor", "default_executor", "read_only_mounts",
@@ -83,13 +84,15 @@ class SandboxExecutor:
         sync_transcripts: bool = True,
         mounts: Mounts = None,
         egress: Any = None,
+        approvals: Any = None,
     ):
         """``transcripts_dir``: root for harness transcript stores (default
         ``~/.agentd/transcripts``). ``sync_transcripts``: also copy them to
         each CLI's usual place (``~/.claude/projects``, ``~/.codex/sessions``).
         ``mounts``: extra host directories the sandbox can read but never
         change, as a list (each at the same path inside) or a
-        ``{host_path: sandbox_path}`` dict (see :func:`read_only_mounts`)."""
+        ``{host_path: sandbox_path}`` dict (see :func:`read_only_mounts`).
+        ``approvals``: what grants :meth:`serve` (default: ``egress``'s)."""
         self.rootfs = Path(rootfs) if not colima else rootfs
         self.image = image
         self.colima = colima
@@ -102,6 +105,9 @@ class SandboxExecutor:
         self.sync_transcripts = sync_transcripts
         self.read_only_mounts = read_only_mounts(mounts)
         self.egress = egress  # agentd.egress.Egress: network access (libkrun only)
+        self.approvals = approvals if approvals is not None else getattr(egress, "approvals", None)
+        self.ports = Ports(lambda: self.session.sandbox if self.session else None, self.approvals,
+                           lambda: self.session.tag if self.session else "")
         self._id = os.urandom(4).hex()
         self._bridge_socket = DEFAULT_HOME / "run" / f"{self._id}-bridge.sock"
         self.session: SandboxSession | None = None
@@ -141,6 +147,12 @@ class SandboxExecutor:
         return self._run_sync(self._create_file(filename, content, Path(cwd)))
 
     def close(self) -> None:
+        if not self._thread.is_alive():
+            return  # closed already
+        try:
+            asyncio.run_coroutine_threadsafe(self.ports.close(), self._loop).result(10)
+        except Exception:
+            pass
         if self.session is not None:
             try:
                 asyncio.run_coroutine_threadsafe(self.session.stop(), self._loop).result(30)
@@ -170,6 +182,18 @@ class SandboxExecutor:
         session, self.session = self.session, None
         if session is not None:
             await self.run(session.stop())
+
+    async def serve(self, name: str, sandbox_port: int, *, host_port: int | None = None, reason: str = "",
+                    timeout: float | None = None) -> int:
+        """Reach the sandbox's loopback ``sandbox_port`` from the host: listens on
+        127.0.0.1:``host_port`` (any free port if None) and returns that port.
+        Needs a grant (see :mod:`agentd.sandbox.ports`); works across sandbox
+        restarts until :meth:`unserve` or the grant ends."""
+        return await self.run(self.ports.serve(name, sandbox_port, host_port=host_port, reason=reason,
+                                               timeout=timeout))
+
+    async def unserve(self, name: str) -> None:
+        await self.run(self.ports.unserve(name))
 
     async def ensure_session(self, cwd: Path) -> SandboxSession:
         """Boot the sandbox (if needed) with ``cwd`` as its workspace."""

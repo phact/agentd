@@ -225,8 +225,110 @@ def test_serve_approval_endpoints(monkeypatch):
             assert body["status"] == "session"
             status, _ = await local.call("POST", "/v1/approvals/apr_nope", json={"decision": "deny"})
             assert status == 404
+            status, _ = await peer.call("POST", f"/v1/approvals/{approval.id}/revoke")
+            assert status == 403, "only approvers revoke"
+            status, body = await approver.call("POST", f"/v1/approvals/{approval.id}/revoke")
+            assert status == 200 and body["status"] == "revoked"
+            status, _ = await local.call("POST", f"/v1/approvals/{approval.id}/revoke")
+            assert status == 409, "nothing granted to revoke"
+            timed = a.request("connect", "s1", {"host": "y.com", "ip": "", "port": 443})
+            status, body = await local.call("POST", f"/v1/approvals/{timed.id}", json={"decision": "session", "ttl": 60})
+            assert status == 200 and body["expires"] - body["decided"] == 60
+            other = a.request("connect", "s1", {"host": "z.com", "ip": "", "port": 443})
+            status, _ = await local.call("POST", f"/v1/approvals/{other.id}", json={"decision": "always", "ttl": 60})
+            assert status == 400, "a ttl is for once or session"
         finally:
             await server.stop()
+    asyncio.run(main())
+
+
+def test_grants_end_when_revoked_or_expired(tmp_path):
+    """A revoked grant is forgotten (and unsaved, for "always"); a ttl ends one by itself."""
+    from agentd.egress import Egress, EgressSession
+
+    async def main():
+        a = Approvals(allow_file=tmp_path / "allow.toml")
+        egress = EgressSession(Egress(fnox=False, approvals=a), tmp_path, Path(tempfile.mkdtemp(dir="/tmp")) / "e.sock",
+                               session="s1")
+        egress.placeholders["GH"] = "ph"
+        await egress.start()
+        try:
+            policy = egress.policy
+            timed = a.request("connect", "s1", {"host": "pypi.org", "ip": "", "port": 443})
+            a.decide(timed.id, "session", ttl=0.3)
+            assert policy.connect("pypi.org", "", 443) == "pass"
+            await asyncio.sleep(0.4)
+            assert policy.connect("pypi.org", "", 443) == "deny", "expired"
+
+            saved = a.request("connect", "s1", {"host": "npmjs.org", "ip": "", "port": 443})
+            a.decide(saved.id, "always")
+            secret = a.request("secret", "s1", {"secret": "GH", "host": "api.github.com", "method": "",
+                                                "path": "", "header": "authorization"})
+            a.decide(secret.id, "always")
+            assert policy.connect("npmjs.org", "", 443) == "pass" and policy.rules_for("api.github.com")
+            a.revoke(saved.id)
+            a.revoke(secret.id)
+            assert policy.connect("npmjs.org", "", 443) == "deny" and not policy.rules_for("api.github.com")
+            assert a.saved_allows() == [] and a.saved_rules() == [], "unsaved"
+            assert a.items[saved.id].status == "revoked"
+            with pytest.raises(ValueError):
+                a.revoke(saved.id)
+            with pytest.raises(ValueError):
+                a.revoke(a.request("connect", "s1", {"host": "x.org", "ip": "", "port": 443}).id)
+        finally:
+            await egress.stop()
+    asyncio.run(main())
+
+
+def test_save_and_unsave_serve_after_the_decision(tmp_path):
+    from agentd.egress.approvals import ServePending
+
+    allow = tmp_path / "allow.toml"
+    allow.write_text('allow = ["pypi.org:443"]\nbrowser_sites = ["github.com"]\nserve = ["old:3000"]\n\n'
+                     '[[secret_rules]]\nsecret = "GH"\ndomain = "api.github.com"\nheader = "authorization"\n'
+                     'methods = []\npaths = []\n')
+
+    def others(a):
+        saved = a._saved()
+        return {k: v for k, v in saved.items() if k != "serve"}
+
+    async def main():
+        a = Approvals(allow_file=allow, hold=0.05)
+        before = others(a)
+        a.save_serve("web", 8000)
+        a.save_serve("web", 8000)
+        assert a.saved_serves() == ["old:3000", "web:8000"], "saved once"
+        assert await a.ask_serve("web", 8000) == Grant("always") and not a.items, "no approval needed"
+
+        a.unsave_serve("web", 8000)
+        a.unsave_serve("web", 8000)
+        a.unsave_serve("never", 1)
+        assert a.saved_serves() == ["old:3000"]
+        with pytest.raises(ServePending):
+            await a.ask_serve("web", 8000)
+
+        # One loaded from allow.toml at startup has no approval: it unsaves all the same.
+        Approvals(allow_file=allow).unsave_serve("old", 3000)
+        assert a.saved_serves() == []
+
+        # Decided "always", then switched to "this session" and back.
+        approval = next(iter(a.items.values()))
+        a.decide(approval.id, "always")
+        assert a.saved_serves() == ["web:8000"]
+        a.unsave_serve("web", 8000)
+        assert a.saved_serves() == [] and a.items[approval.id].status == "session"
+        assert a.live(Grant("always", approval.id)), "what's served now stays served"
+        a.save_serve("web", 8000)
+        assert a.saved_serves() == ["web:8000"] and a.list()[0].public()["status"] == "always"
+
+        # Revoked, denied and expired approvals stay as they are.
+        a.revoke(approval.id)
+        denied = a.request("serve", "", {"name": "web", "port": 8000, "host_port": None})
+        a.decide(denied.id, "deny")
+        a.save_serve("web", 8000)
+        a.unsave_serve("web", 8000)
+        assert a.items[approval.id].status == "revoked" and a.items[denied.id].status == "deny"
+        assert others(a) == before, "the rest of allow.toml is untouched"
     asyncio.run(main())
 
 

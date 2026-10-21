@@ -28,6 +28,7 @@ import re
 import secrets as _secrets
 import string
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,14 @@ class Grant:
     saved in allow.toml by an earlier run) and decision."""
     decision: str                     # once | session | always
     approval: str | None = None
+    expires: float | None = None      # time.time() it ends at (decided with a ttl)
+
+    def live(self) -> bool:
+        return self.expires is None or time.time() < self.expires
+
+
+def _live(entry: "SecretRule | Allow") -> bool:
+    return entry.grant is None or entry.grant.live()
 
 
 @dataclass(frozen=True)
@@ -113,7 +122,7 @@ class Policy:
 
     def rules_for(self, host: str | None, port: int | None = None) -> list[SecretRule]:
         return [r for r in self.rules + self.once_rules
-                if host and r.domain == host.lower() and (port is None or r.port == port)]
+                if host and r.domain == host.lower() and (port is None or r.port == port) and _live(r)]
 
     def use(self, rule: SecretRule) -> None:
         """A rule was used to send its secret: a single-use one is spent."""
@@ -121,6 +130,11 @@ class Policy:
             if r is rule:
                 del self.once_rules[i]
                 return
+
+    def drop(self, approval_id: str) -> None:
+        """Forget every entry an approval granted (it was revoked)."""
+        for entries in (self.rules, self.allows, self.once_rules, self.once_allows):
+            entries[:] = [e for e in entries if e.grant is None or e.grant.approval != approval_id]
 
     def connect(self, host: str | None, ip: str, port: int) -> str:
         """"intercept" | "pass" | "deny" for a new connection."""
@@ -136,10 +150,10 @@ class Policy:
                 a.grant is None and a.matches(host, ip, port) for a in self.allows)
             return "intercept", rules[0] if granted else None
         for a in self.allows:
-            if a.matches(host, ip, port):
+            if a.matches(host, ip, port) and _live(a):
                 return "pass", a
         for i, a in enumerate(self.once_allows):
-            if a.matches(host, ip, port):
+            if a.matches(host, ip, port) and _live(a):
                 del self.once_allows[i]
                 return "pass", a
         return "deny", None

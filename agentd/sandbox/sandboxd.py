@@ -12,6 +12,10 @@ can:
   * ``listen``   create a sandbox-side endpoint (a Unix socket or loopback TCP
                  port). Every connection to it becomes a ``connect`` stream back
                  to the host, which decides where (if anywhere) it goes.
+  * ``dial``     the reverse: connect to a loopback TCP port in the sandbox
+                 (``{"tcp": ["127.0.0.1", port]}``) and splice it to the stream.
+                 Only the host opens streams here, so nothing in the sandbox
+                 can dial (the host refuses any stream but ``connect``).
   * ``shutdown`` sync and exit, which powers the microVM off.
 
 The sandbox has no network device and no TSI, so these endpoints are how the
@@ -22,6 +26,7 @@ Stdlib only: this file and ``mux.py`` are copied into the sandbox rootfs.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import os
 import pwd
 import secrets
@@ -301,6 +306,8 @@ class Sandboxd:
             await self._shell(stream)
         elif kind == "listen":
             await self._listen(stream)
+        elif kind == "dial":
+            await self._dial(stream)
         elif kind == "shutdown":
             await stream.close({"ok": True})
             os.sync()
@@ -393,6 +400,30 @@ class Sandboxd:
             server = await asyncio.start_server(on_local, host=host, port=int(port))
         self.listeners[name] = server
         await stream.close({"ok": True})
+
+    async def _dial(self, stream: Stream) -> None:
+        """Connect to a loopback port in the sandbox; OPENED once connected."""
+        try:
+            host, port = stream.meta["tcp"]
+            port = int(port)
+            if not ipaddress.ip_address(host).is_loopback or not 0 < port < 65536:
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            await stream.close({"error": "dial: only a loopback address and port, e.g. [\"127.0.0.1\", 8000]"})
+            return
+        if any(sock.getsockname()[:2] == (str(ipaddress.ip_address(host)), port)
+               for server in self.listeners.values() for sock in server.sockets
+               if sock.family in (socket.AF_INET, socket.AF_INET6)):
+            # agentd's own endpoints lead back to the host (e.g. a model proxy that adds a credential).
+            await stream.close({"error": f"dial {host}:{port}: that is one of agentd's endpoints"})
+            return
+        try:
+            reader, writer = await asyncio.open_connection(host, port)
+        except OSError as e:
+            await stream.close({"error": f"dial {host}:{port}: {e.strerror or e}"})
+            return
+        await stream.accept()
+        await splice(stream, reader, writer)
 
 
 def log(msg: str) -> None:

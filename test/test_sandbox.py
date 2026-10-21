@@ -290,6 +290,76 @@ class TestEndpoints:
         assert rc == 0 and out.startswith("failed"), out
 
 
+# A loopback TCP echo server for the sandbox: prints "ready", then "closed" per connection that ends.
+ECHO = """
+import socket, sys, threading
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(); print("ready", flush=True)
+def serve(c):
+    while (d := c.recv(4096)): c.sendall(b"echo:" + d)
+    print("closed", flush=True); c.close()
+while True:
+    c, _ = s.accept(); threading.Thread(target=serve, args=(c,), daemon=True).start()
+"""
+
+
+async def _start_echo(sb, port, python="python3"):
+    """Start ECHO on ``port`` in the sandbox; returns its exec stream once it listens."""
+    stream = await sb.open_exec([python, "-u", "-c", ECHO, str(port)])
+    out = b""
+    while b"ready" not in out:
+        chunk = await stream.read()
+        assert chunk, out
+        out += chunk
+    return stream
+
+
+async def _until(stream, text: bytes, timeout=10):
+    out = b""
+    while text not in out:
+        out += await asyncio.wait_for(stream.read(), timeout)
+    return out
+
+
+class TestDial:
+    """The host dials into the sandbox's loopback, over the same link."""
+
+    def test_dial_loopback_only_and_refusals(self, make_sandbox):
+        async def go():
+            endpoints = {"model": Endpoint(("tcp", "127.0.0.1", 8080), ("tcp", "127.0.0.1", 1))}
+            async with make_sandbox(endpoints=endpoints) as sb:
+                server = await _start_echo(sb, 9000, PY)
+                stream = await sb.dial(9000)
+                await stream.write(b"hi")
+                assert await stream.read() == b"echo:hi"
+                # Closing (not half-closing) the stream drops the sandbox-side connection.
+                await stream.close({"error": "revoked"})
+                await _until(server, b"closed")
+
+                with pytest.raises(ConnectionRefusedError, match="9001"):
+                    await sb.dial(9001)
+                with pytest.raises(ConnectionRefusedError, match="loopback"):
+                    await sb.dial(80, host="10.0.2.2")
+                with pytest.raises(ConnectionRefusedError, match="loopback"):
+                    await sb.dial(9000, host="localhost")
+                with pytest.raises(ConnectionRefusedError, match="agentd's endpoints"):
+                    await sb.dial(8080)
+
+        run(go())
+
+    def test_sandbox_cannot_open_a_dial(self, make_sandbox):
+        async def go():
+            async with make_sandbox() as sb:
+                # What the host does with a stream the sandbox side opens: only connect.
+                from agentd.sandbox.mux import Stream
+                stream = Stream(sb._mux, 2, {"kind": "dial", "tcp": ["127.0.0.1", 22]})
+                sb._mux._streams[2] = stream
+                await sb._on_sandbox_stream(stream)
+                return stream.close_meta
+
+        assert run(go()) == {"error": "sandbox may only open connect streams"}
+
+
 def test_boot_timing_report(make_sandbox, capsys):
     async def go():
         async with make_sandbox() as sb:
@@ -449,6 +519,116 @@ class TestShellSession:
 
         with workdir() as ws, make_executor() as ex:
             assert asyncio.run(go(ex, Path(ws))) == ("10", 0)
+
+
+class TestServe:
+    """executor.serve: a host port for a sandbox port, granted through approvals."""
+
+    def test_serve_needs_a_grant_survives_restarts_and_ends_with_it(self, make_executor, tmp_path):
+        from aiohttp import web
+
+        from agentd.egress.approvals import Approvals, ServeDenied, ServePending
+
+        async def go(ws):
+            events = []
+            decide = {}  # (name, port) -> decision for approval.requested
+
+            async def hook(request):
+                event = await request.json()
+                events.append(event)
+                a = event.get("approval") or {}
+                if event["type"] == "approval.requested" and a["kind"] == "serve":
+                    d = decide.get((a["details"]["name"], a["details"]["port"]))
+                    if d:
+                        approvals.decide(a["id"], *d)
+                return web.json_response({})
+            app = web.Application()
+            app.router.add_post("/hook", hook)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]
+            approvals = Approvals(f"http://127.0.0.1:{port}/hook", allow_file=tmp_path / "allow.toml", hold=10)
+
+            async def echo(host_port, data=b"hi"):
+                reader, writer = await asyncio.open_connection("127.0.0.1", host_port)
+                writer.write(data)
+                got = await asyncio.wait_for(reader.read(100), 10)
+                return got, reader, writer
+
+            async def refused(host_port, secs=5):
+                for _ in range(secs * 10):
+                    try:
+                        _, w = await asyncio.open_connection("127.0.0.1", host_port)
+                        w.close()
+                    except OSError:
+                        return True
+                    await asyncio.sleep(0.1)
+                return False
+
+            with make_executor(approvals=approvals) as ex:
+                try:
+                    await ex.ensure_session(ws)
+                    server = await ex.run(_start_echo(ex.session.sandbox, 9000))
+
+                    # Nobody decides: pending, and no listener.
+                    with pytest.raises(ServePending):
+                        await ex.serve("web", 9000, timeout=0.5)
+                    pending = next(e["approval"]["id"] for e in events if e["type"] == "approval.requested")
+                    approvals.decide(pending, "deny")
+                    decide[("web", 9000)] = ("deny",)  # asking again is a new approval
+                    with pytest.raises(ServeDenied):
+                        await ex.serve("web", 9000)
+                    decide[("web", 9000)] = ("session",)
+
+                    # Decided "session" on the webhook: a host port, each connection reported.
+                    host_port = await ex.serve("web", 9000)
+                    assert (await echo(host_port))[0] == b"echo:hi"
+                    granted = [e for e in events if e["type"] == "approval.requested"][-1]["approval"]["id"]
+                    for _ in range(50):
+                        if any(e["type"] == "grant.used" for e in events):
+                            break
+                        await asyncio.sleep(0.1)
+                    used = [e for e in events if e["type"] == "grant.used"]
+                    assert used[0]["kind"] == "serve" and used[0]["grant"]["approval"] == granted
+                    assert used[0]["grant"]["rule"] == {"name": "web", "port": 9000}
+                    assert used[0]["host_port"] == host_port and used[0]["peer"].startswith("127.0.0.1:")
+
+                    # The sandbox restarts: the same host port reaches the new one.
+                    await ex.stop_session()
+                    await ex.ensure_session(ws)
+                    server = await ex.run(_start_echo(ex.session.sandbox, 9000))
+                    got, reader, writer = await echo(host_port, b"again")
+                    assert got == b"echo:again"
+
+                    # Revoked: the listener closes and the open connection drops.
+                    approvals.revoke(granted)
+                    assert await asyncio.wait_for(reader.read(100), 5) == b""
+                    await ex.run(_until(server, b"closed"))
+                    assert await refused(host_port)
+                    assert "web" not in ex.ports.served
+
+                    # A ttl ends the grant by itself; a fixed host port is used as given.
+                    decide[("api", 9000)] = ("session", "local", None, 1.5)
+                    fixed = await ex.serve("api", 9000, host_port=host_port)
+                    assert fixed == host_port and (await echo(fixed))[0] == b"echo:hi"
+                    assert await refused(fixed)
+
+                    # "always" is saved: serving again doesn't ask.
+                    decide[("docs", 9000)] = ("always",)
+                    p = await ex.serve("docs", 9000)
+                    await ex.unserve("docs")
+                    asked = len(events)
+                    p2 = await ex.serve("docs", 9000)
+                    assert (await echo(p2))[0] == b"echo:hi"
+                    assert not [e for e in events[asked:] if e["type"] == "approval.requested"]
+                    assert "docs:9000" in approvals.saved_serves() and p
+                finally:
+                    await runner.cleanup()
+
+        with workdir() as ws:
+            run(go(Path(ws)))
 
 
 def test_cli_transport_disables_every_claude_code_tool():

@@ -66,7 +66,7 @@ The macOS arm64 and Linux x86_64/aarch64 wheels carry the `agentd-krun` launcher
 Both behave the same:
 
 - **One sandbox per client**, started on first use. The workspace (`cwd`) appears at the same path inside, as do the skills dir and transcript folders. Nothing else from the host is visible unless you add it with `mounts=`.
-- **No network.** The only way out is a few sandbox-side endpoints tunneled over the host's one connection: the MCP bridge and the model proxies. Each has a fixed host target.
+- **No network.** The only way out is a few sandbox-side endpoints tunneled over the host's one connection: the MCP bridge and the model proxies. Each has a fixed host target. The only way in is a port the host [serves](#serving-a-sandbox-port), with a grant.
 - **No host environment.** Code runs as the `agent` user with an explicit environment; your keys and env vars don't leak in.
 - Files written outside the workspace (e.g. `/tmp`) disappear when the session ends.
 
@@ -87,6 +87,22 @@ DockerExecutor(mounts={"~/notes": "/home/agent/notes"})   # or {host_path: sandb
 Read-only is enforced outside the sandbox (libkrun's read-only virtiofs device; Docker `:ro` bind mounts), so even root inside can't write. Sources must be existing directories, and system paths (`/usr`, `/etc`, ...) can't be mounted over. With Docker on macOS, they must be inside a directory shared with the Docker VM.
 
 agentd refuses any share (workspace or mount) that would expose its own sockets (`~/.agentd/run`, `~/.agentd/serve`), its CA key or your Claude/Codex login files, so e.g. mounting `~` is an error rather than a leak.
+
+## Serving a sandbox port
+
+A server the agent starts in the sandbox (a dev server, a notebook) can't be reached from outside, and nothing in the sandbox can change that. The host can reach it, with a grant:
+
+```python
+approvals = Approvals(webhook="https://approver.example/hook")
+ex = KrunExecutor(approvals=approvals)            # or egress=Egress(approvals=...); DockerExecutor too
+port = await ex.serve("web", 8000)                # asks; then http://127.0.0.1:<port> on the host
+await ex.unserve("web")
+```
+
+- `serve(name, sandbox_port, *, host_port=None)` listens on the host's `127.0.0.1:host_port` (a free port if none is given) and returns it. Each connection is dialed into the sandbox's `127.0.0.1:sandbox_port` over the same channel as everything else (`Sandbox.dial(port)`; sandboxd's `dial` stream), so it works the same with libkrun and Docker. sandboxd dials loopback addresses only, never its own endpoints (they lead back to the host's model proxies), and only the host can open a dial.
+- It doesn't listen without a grant: an approval of kind `serve` (`{"name", "port", "host_port"}`), announced to the webhook and decided like a `connect` one. `once` and `session` hold until `unserve`; `always` is saved (`serve = ["web:8000"]` in `~/.agentd/egress/allow.toml`) and later calls don't ask. `approvals.save_serve(name, port)` / `unsave_serve(name, port)` save or unsave one after it was decided (or one loaded from `allow.toml`); they only change what the next start has, not what's served now. Not decided within the hold: `ServePending` (call again; it waits on the same approval). Denied: `ServeDenied`.
+- Every connection dialed in emits `grant.used` (`kind` `serve`). When the grant is revoked or its `ttl` runs out, the listener closes and open connections drop.
+- The listener belongs to the executor and dials whichever sandbox is running, so it keeps working across `stop_session()` restarts (a connection while none is running is closed). `close()` ends it.
 
 ## Architecture
 
@@ -113,7 +129,7 @@ agentd refuses any share (workspace or mount) that would expose its own sockets 
 
 | Module | Role |
 |---|---|
-| `agentd/sandbox/` | `base` (channel, exec/shell, endpoints), `krun` / `docker` backends, `sandboxd` + `mux` (inside the sandbox), `session`, `executor`, `tls`, `rootfs`, `launcher.c` |
+| `agentd/sandbox/` | `base` (channel, exec/shell, endpoints, dial), `krun` / `docker` backends, `sandboxd` + `mux` (inside the sandbox), `session`, `executor`, `ports` (served ports), `tls`, `rootfs`, `launcher.c` |
 | `agentd/model_proxy.py` | Host-side proxies that add credentials |
 | `agentd/harness/` | Claude Code and Codex drivers, `harness=` routing for chat and Responses |
 | `agentd/ptc.py` | PTC loop, skills generation, client patching |
