@@ -107,6 +107,14 @@ async def _site(state):
             "<form method='post' action='/login'><input name='pw' type='password' maxlength='4'>"
             "<button>Sign in</button></form>")))
 
+    async def login_framed(request):
+        # A sign-in pop-up like OpenTable's: the page's own boxes, and the form in an iframe
+        # (same site: in the page's process; ?to=host:port: that server's, maybe its own process).
+        src = f"http://{request.query['to']}/login" if "to" in request.query else "/login"
+        return web.Response(content_type="text/html", text=page.format(t="Restaurant", b=(
+            "<input name='q' placeholder='Location, restaurant or cuisine'><select name='party'><option>2</option>"
+            f"</select><button>Search</button><iframe src='{src}' width=400 height=200></iframe>")))
+
     async def popup(request):
         return web.Response(content_type="text/html", text=page.format(t="Links", b=(
             "<a href='https://example.org/' target='_blank'>Open elsewhere</a>")))
@@ -194,6 +202,7 @@ async def _site(state):
     app.router.add_get("/login-hostile", login_hostile)
     app.router.add_get("/consent", consent)
     app.router.add_get("/login-short", login_short)
+    app.router.add_get("/login-framed", login_framed)
     app.router.add_post("/login", login)
     app.router.add_get("/2fa", twofa_form)
     app.router.add_post("/2fa", twofa)
@@ -326,6 +335,52 @@ def test_live_fill_picks_fields_by_structure(tmp_path):
             await b.open(f"http://localhost:{port}/login-short")
             with pytest.raises(br.BrowserAccessError, match="took focus"):
                 await b.fill_login("short")
+        finally:
+            await b.close()
+            await runner.cleanup()
+    asyncio.run(main())
+
+
+@LIVE
+def test_live_fill_into_a_sign_in_iframe(tmp_path):
+    _fnox(tmp_path)
+
+    async def main():
+        state = {}
+        runner, port = await _site(state)
+        here, other = f"localhost:{port}", f"127.0.0.1:{port}"
+        b = br.Browser(workspace=tmp_path, allowed=True, fnox_cwd=tmp_path, logins_allowed=True,
+                       logins={"local": _login(port), "both": _login(port, hosts=[here, other])})
+        try:
+            # The form in an iframe of the same site: filled there, submitted by the agent.
+            await b.open(f"http://{here}/login-framed")
+            r = await b.fill_login("local")
+            assert r["filled"] == ["username", "password"] and "login" not in state
+            await b.click(_ref(r, "Sign in"))
+            for _ in range(50):
+                if "login" in state:
+                    break
+                await asyncio.sleep(0.1)
+            assert state.pop("login") == ("alice@example.com", "s3cret-pass-1234")
+            assert "s3cret-pass-1234" not in json.dumps(r)
+            # An iframe in its own process, its host one of the login's too.
+            await b.open(f"http://{here}/login-framed?to={other}")
+            r = await b.fill_login("both")
+            assert r["filled"] == ["username", "password"]
+            await b.click(_ref(r, "Sign in"))
+            for _ in range(50):
+                if "login" in state:
+                    break
+                await asyncio.sleep(0.1)
+            assert state.pop("login") == ("alice@example.com", "s3cret-pass-1234")
+            # An iframe from a host that isn't the login's: nothing is typed into it.
+            await b.open(f"http://{here}/login-framed?to={other}")
+            with pytest.raises(br.BrowserAccessError, match="can't fill local's login here"):
+                await b.fill_login("local")
+            # The login's site framed inside another site: refused at the page.
+            await b.open(f"http://{other}/login-framed?to={here}")
+            with pytest.raises(br.BrowserAccessError, match="login hosts"):
+                await b.fill_login("local")
         finally:
             await b.close()
             await runner.cleanup()

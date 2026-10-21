@@ -706,6 +706,9 @@ class Browser:
     async def _login_host_ok(self, site: str) -> tuple[bool, str]:
         """Whether the page is on one of the login's hosts, address and port both."""
         url = (await self._send("Page.getFrameTree"))["frameTree"]["frame"].get("url", "")  # Chrome's, not the page's
+        return self._url_on_login_host(site, url)
+
+    def _url_on_login_host(self, site: str, url: str) -> tuple[bool, str]:
         parts = urlsplit(url)
         host = (parts.hostname or "").lower()
         try:
@@ -717,11 +720,53 @@ class Browser:
         ok = any(fnmatch.fnmatchcase(host, h) and port == p for h, p in map(_host_port, self._login_hosts(site)))
         return ok, _join_host_port(host, port)
 
-    async def _on_login_host(self, site: str) -> None:
+    async def _on_login_host(self, site: str, plan: dict | None = None) -> None:
+        """The page, and the frame a fill plan's fields are in (and every frame between them),
+        are on the login's hosts."""
         ok, host = await self._login_host_ok(site)
+        if ok and plan and plan.get("frame"):
+            ok, host = await self._frame_on_login_host(site, plan["frame"])
         if not ok:
             raise BrowserAccessError(f"the page is on {host!r}, not {site}'s login hosts "
                                      f"{self._login_hosts(site)}: its credentials are only typed there")
+
+    async def _tab_frames(self) -> dict[str, dict]:
+        """The current tab's frames, in document order: frame id -> session, url, parent frame id
+        (Chrome's view, not the pages'). Iframes in their own process are listed under their own session."""
+        frames: dict[str, dict] = {}
+
+        def walk(tree: dict, session: str, parent: str | None) -> None:
+            f = tree["frame"]
+            # An iframe in its own process is its session's root: its parent is in another
+            # session's tree (unknown: "?", so a check above it fails rather than stops there).
+            parent = parent or f.get("parentId") or (frames.get(f["id"]) or {}).get("parent") or "?"
+            frames[f["id"]] = {"session": session, "url": f.get("url", ""), "parent": parent}
+            for child in tree.get("childFrames") or []:
+                walk(child, session, f["id"])
+
+        top = (await self._send("Page.getFrameTree"))["frameTree"]
+        walk(top, self._session, None)
+        frames[top["frame"]["id"]]["parent"] = None
+        for session in [s for s in self._frames if self._tab_of(s) == self._session]:
+            with contextlib.suppress(RuntimeError, asyncio.TimeoutError):
+                walk((await self._send("Page.getFrameTree", session=session))["frameTree"], session, None)
+        return frames
+
+    async def _frame_on_login_host(self, site: str, frame: str, frames: dict | None = None) -> tuple[bool, str]:
+        """Whether a frame and each frame above it are on the login's hosts (an iframe of the
+        login's site inside another site doesn't count)."""
+        frames = frames if frames is not None else await self._tab_frames()
+        for _ in range(32):
+            f = frames.get(frame)
+            if f is None:
+                return False, "a frame that's gone"
+            ok, host = self._url_on_login_host(site, f["url"])
+            if not ok:
+                return False, host
+            if f["parent"] is None:
+                return True, host
+            frame = f["parent"]
+        return False, "frames nested too deep"
 
     # ------------------------------------------------------------------ #
     # The per-site gate
@@ -1828,15 +1873,17 @@ class Browser:
             await self._send("Input.dispatchKeyEvent", {"type": "char", "text": ch})
             await asyncio.sleep(random.uniform(0.03, 0.09))
 
-    async def _fill_field(self, node: int, text: str) -> None:
-        """Type a credential, verify the box got every character (by length only: the value is
-        never read back), retype once if not, else fail rather than let it be submitted."""
+    async def _fill_field(self, plan: dict, field: str, text: str) -> None:
+        """Type a credential into a fill plan's field, verify the box got every character (by
+        length only: the value is never read back), retype once if not, else fail rather than
+        let it be submitted."""
         await self._dismiss_consent(rounds=1)  # banners often appear while the form is being filled
-        handle = await self._handle(node)
+        node, session, frame = plan[field], plan.get("session"), plan.get("frame")
+        handle = await self._handle(node, session, frame)
         length = "function() { return (this.value !== undefined ? this.value : this.textContent || '').length; }"
         for attempt in range(2):
-            await self._type_into(node, text, clear=True)
-            if (await self._on(handle, length) or 0) >= len(text):  # >=: some fields format what's typed
+            await self._type_into(node, text, clear=True, session=session, frame=frame)
+            if (await self._on(handle, length, session=session) or 0) >= len(text):  # >=: some fields format what's typed
                 return
         raise BrowserAccessError("the page took focus while typing (or the field doesn't take the whole "
                                  "credential): don't submit")
@@ -2037,20 +2084,38 @@ class Browser:
     # Filling a login form
     # ------------------------------------------------------------------ #
 
-    async def _login_fields(self) -> dict[str, Any]:
-        """{step, password/username/totp: backendNodeId} for the current page, or {error}."""
-        r = await self._isolated(_LOGIN_FIELDS_JS, by_value=False)
+    async def _login_fields(self, site: str) -> dict[str, Any]:
+        """{step, password/username/totp: backendNodeId, session, frame} for the current page, or
+        {error}. The page's own form first; else one in an iframe (a sign-in pop-up) when that
+        frame and every frame above it are on the login's hosts."""
+        plan = await self._frame_login_fields(None, None)
+        if plan.get("step") or "several" in plan.get("error", ""):
+            return plan
+        frames = await self._tab_frames()
+        for frame_id, f in frames.items():
+            if f["parent"] is None or not (await self._frame_on_login_host(site, frame_id, frames))[0]:
+                continue
+            with contextlib.suppress(RuntimeError, asyncio.TimeoutError):
+                inner = await self._frame_login_fields(f["session"], frame_id)
+                if inner.get("step") or "several" in inner.get("error", ""):
+                    return inner
+        return plan
+
+    async def _frame_login_fields(self, session: str | None, frame: str | None) -> dict[str, Any]:
+        r = await self._isolated(_LOGIN_FIELDS_JS, by_value=False, session=session, frame=frame)
         oid = r.get("result", {}).get("objectId")
         if not oid:
             return {"error": "couldn't read the page"}
-        props = (await self._send("Runtime.getProperties", {"objectId": oid, "ownProperties": True}))["result"]
-        plan: dict[str, Any] = {}
+        props = (await self._send("Runtime.getProperties", {"objectId": oid, "ownProperties": True},
+                                  session=session))["result"]
+        plan: dict[str, Any] = {"session": session, "frame": frame}
         for p in props:
             v = p.get("value", {})
             if v.get("type") == "string":
                 plan[p["name"]] = v.get("value")
             elif v.get("objectId") and v.get("subtype") == "node":
-                plan[p["name"]] = (await self._send("DOM.describeNode", {"objectId": v["objectId"]}))["node"]["backendNodeId"]
+                plan[p["name"]] = (await self._send("DOM.describeNode", {"objectId": v["objectId"]},
+                                                    session=session))["node"]["backendNodeId"]
         return plan
 
     @contextlib.contextmanager
@@ -2125,7 +2190,7 @@ class Browser:
             await self._settle()
         site = a["site"]
         on_login, _ = await self._login_host_ok(site)
-        plan = await self._login_fields() if on_login else {}
+        plan = await self._login_fields(site) if on_login else {}
         failed = bool(on_login and plan.get("step") == "password")
         self._attempt = None
         with self._attempts() as data:
@@ -2159,7 +2224,7 @@ class Browser:
             deadline = time.monotonic() + LOGIN_FORM_WAIT  # forms built by JavaScript after the load
             while True:
                 await self._dismiss_consent(rounds=1)
-                plan = await self._login_fields()
+                plan = await self._login_fields(site)
                 if plan.get("step") or time.monotonic() >= deadline or "several" in plan.get("error", ""):
                     break
                 await asyncio.sleep(0.5)
@@ -2172,10 +2237,10 @@ class Browser:
             filled = []
             if step == "password":
                 if plan.get("username") and conf.get("username"):
-                    await self._fill_field(plan["username"], host_secrets.secret(conf["username"], **kw))
+                    await self._fill_field(plan, "username", host_secrets.secret(conf["username"], **kw))
                     filled.append("username")
-                await self._on_login_host(site)  # still there, right before the password
-                await self._fill_field(plan["password"], host_secrets.secret(conf["password"], **kw))
+                await self._on_login_host(site, plan)  # still there, right before the password
+                await self._fill_field(plan, "password", host_secrets.secret(conf["password"], **kw))
                 filled.append("password")
                 self._use_login(site)  # credentials typed: a 'once' approval is now used
                 self._totp_until[site] = time.time() + TOTP_WINDOW
@@ -2192,10 +2257,10 @@ class Browser:
                                              "before: not filling it")
                 code = totp(host_secrets.secret(conf["totp"], **kw))
                 host_secrets.remember(code)  # derived, not read from fnox: scrub it from snapshots too
-                await self._fill_field(plan["totp"], code)
+                await self._fill_field(plan, "totp", code)
                 filled.append("totp")
             elif step == "username":
-                await self._fill_field(plan["username"], host_secrets.secret(conf["username"], **kw))
+                await self._fill_field(plan, "username", host_secrets.secret(conf["username"], **kw))
                 filled.append("username")
         page = await self._snapshot()
         return {"filled": filled, "next": "click the form's sign-in button once (never retry a failed login)",
