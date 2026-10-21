@@ -1,8 +1,8 @@
 """
 Claude Code's persistent sessions (agentd.harness.claude_live), live: the real
 ``claude`` CLI in a real sandbox making real model calls. One process per
-conversation, unprompted turns after background tasks, interrupting instead of
-killing, idle close and resume, set_model.
+conversation, unprompted turns after background tasks, new questions folded
+into a running turn, interrupt, idle close and resume, set_model.
 """
 import asyncio
 from pathlib import Path
@@ -16,7 +16,7 @@ pytestmark = live
 MODEL = "claude-haiku-4-5"
 BACKGROUND = ("Use the Bash tool with run_in_background set to true to run `sleep {secs}; echo FALCON-9`. "
               "Don't wait for it: reply just STARTED. When it finishes, reply with its output.")
-SLOW = "Use the Bash tool (not in the background) to run `sleep 120`, then reply DONE."
+SLOW = "Use the Bash tool (not in the background) to run `sleep {secs}`, then reply DONE."
 
 
 def _sandboxed(live_executor, test, **harness_kw):
@@ -87,7 +87,7 @@ def test_unprompted_turn_after_a_background_task(live_executor):
     _sandboxed(live_executor, test)
 
 
-def test_new_question_interrupts_and_background_tasks_survive(live_executor):
+def test_new_question_folds_into_the_running_turn(live_executor):
     async def test(harness, cwd):
         got: list[LiveTurn] = []
         harness.on_unprompted = got.append
@@ -95,11 +95,11 @@ def test_new_question_interrupts_and_background_tasks_survive(live_executor):
         sid = first[-1].session_id
         proc = harness._live[sid]
 
-        # A turn stuck in a slow tool, then a new question: the old turn is interrupted.
+        # A turn in a slow tool, then a new question: it's folded in, and the old turn's stream ends.
         slow_events = []
 
         async def slow():
-            async for e in harness.run(SLOW, cwd=cwd, model=MODEL, resume=sid):
+            async for e in harness.run(SLOW.format(secs=10), cwd=cwd, model=MODEL, resume=sid):
                 slow_events.append(e)
         slow_task = asyncio.ensure_future(slow())
         for _ in range(600):
@@ -108,20 +108,50 @@ def test_new_question_interrupts_and_background_tasks_survive(live_executor):
             await asyncio.sleep(0.1)
         new = await _turn(harness, cwd, "Reply with just the word PONG.", resume=sid)
         await asyncio.wait_for(slow_task, 30)
-        assert slow_events[-1].kind == "result" and slow_events[-1].is_error, "interrupted"
-        assert "PONG" in _texts(new)
+        end = slow_events[-1]
+        assert end.kind == "result" and not end.is_error and "continued_by" in (end.data or {})
+        assert "PONG" in _texts(new) and not new[-1].is_error
 
-        # Cancelled (the caller went away): interrupted, the process stays.
-        cancelled = asyncio.ensure_future(_turn(harness, cwd, SLOW, resume=sid))
-        await asyncio.sleep(8)
+        # The caller went away: the turn runs to its end, the next one follows.
+        cancelled = asyncio.ensure_future(_turn(harness, cwd, SLOW.format(secs=5), resume=sid))
+        await asyncio.sleep(4)
         cancelled.cancel()
         again = await _turn(harness, cwd, "Reply with just the word AGAIN.", resume=sid)
-        assert "AGAIN" in _texts(again)
+        assert "AGAIN" in _texts(again) and not again[-1].is_error
 
         # The background task started before all that still finished and spoke up.
         turn = await _first(got)
         assert "FALCON-9" in _texts([e async for e in turn.events()])
         assert harness._live[sid] is proc and proc.alive
+    _sandboxed(live_executor, test)
+
+
+def test_interrupt_stops_the_turn_not_background_tasks(live_executor):
+    async def test(harness, cwd):
+        got: list[LiveTurn] = []
+        harness.on_unprompted = got.append
+        first = await _turn(harness, cwd, BACKGROUND.format(secs=30))
+        sid = first[-1].session_id
+        proc = harness._live[sid]
+        slow_events = []
+
+        async def slow():
+            async for e in harness.run(SLOW.format(secs=120), cwd=cwd, model=MODEL, resume=sid):
+                slow_events.append(e)
+        slow_task = asyncio.ensure_future(slow())
+        for _ in range(600):
+            if any(e.kind == "tool_use" for e in slow_events):
+                break
+            await asyncio.sleep(0.1)
+        assert await proc.interrupt()
+        await asyncio.wait_for(slow_task, 30)
+        assert slow_events[-1].kind == "result" and slow_events[-1].is_error, "interrupted"
+        ps, _ = await harness.executor.run(harness.executor.session.sandbox.exec(["ps", "-eo", "args"], user="root"))
+        assert "sleep 120" not in ps.decode(), "the turn's tool was stopped"
+        after = await _turn(harness, cwd, "Reply with just the word AGAIN.", resume=sid)
+        assert "AGAIN" in _texts(after) and harness._live[sid] is proc, "the process stays"
+        turn = await _first(got)
+        assert "FALCON-9" in _texts([e async for e in turn.events()]), "the background task ran on"
     _sandboxed(live_executor, test)
 
 

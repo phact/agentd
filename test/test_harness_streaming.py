@@ -187,7 +187,9 @@ def test_live_abandoned_stream_kills_claude_and_its_tools(live_executor):
 
     (DEFAULT_HOME / "tmp").mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=DEFAULT_HOME / "tmp") as ws, live_executor() as ex:
-        client = patch_openai_with_ptc(OpenAI(api_key="unused"), cwd=Path(ws), executor=ex, harness="claude-code")
+        # One-shot turns (a persistent session's turn runs to its end instead: test_claude_live).
+        client = patch_openai_with_ptc(OpenAI(api_key="unused"), cwd=Path(ws), executor=ex, harness="claude-code",
+                                       harness_options={"claude-code": {"persistent": False}})
         stream = client.responses.create(
             model="claude-sonnet-5", stream=True,
             input="Run exactly this with your Bash tool and wait for it: `sleep 120 && echo late > late.txt`")

@@ -250,14 +250,14 @@ def test_live_claude_code_persistent_session(live_executor):
                                            input="Reply with just the word PONG.")
         assert "PONG" in r2.output_text and r2.agentd["session_id"] == r1.agentd["session_id"]
 
-        # Cancel a turn mid-way: interrupted, the process (and the background job) stays.
+        # Stop reading a turn mid-way: it runs to its end; the process (and the background job) stays.
         async def long_turn():
             stream = await client.responses.create(model=model, previous_response_id=r2.id, stream=True,
-                                                   input="Use Bash to run `sleep 60`, then reply DONE.")
+                                                   input="Use Bash to run `sleep 6`, then reply DONE.")
             async for _ in stream:
                 pass
         task = asyncio.ensure_future(long_turn())
-        await asyncio.sleep(8)
+        await asyncio.sleep(4)
         task.cancel()
         r3 = await client.responses.create(model=model, previous_response_id=r2.id,
                                            input="Reply with just the word AGAIN.")

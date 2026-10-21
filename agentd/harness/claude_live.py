@@ -12,15 +12,17 @@ Each message carries a uuid; the CLI reports ``command_lifecycle`` events for
 it (queued, started, completed), which is how output is attributed:
 
   * events between a message's ``started`` and the next ``result`` answer it.
-    A message written while a turn is running may be folded into that turn
-    (at its next tool result): it then takes over the rest of the turn, and
-    the earlier turn's stream ends.
+    A message written while a turn is running is folded into that turn (at
+    its next tool result): it takes over the rest of the turn, and the
+    earlier turn's stream ends. A message written during an unprompted turn
+    waits for it.
   * events that start while no turn is running are an **unprompted** turn
     (after a background task's ``task_notification``); they go to
     ``on_unprompted`` as a stream of their own.
-  * ``interrupt`` ends the running turn (its ``result`` has
-    ``subtype: error_during_execution``) without ending the process or its
-    background tasks.
+  * a turn whose reader went away runs to its end.
+  * ``interrupt`` stops the running turn (its foreground tool is killed and
+    its ``result`` has ``subtype: error_during_execution``). The process and
+    its background tasks keep running (checked with CLI 2.1.287 and 2.1.296).
 
 ``background_tasks_changed`` events say which background tasks are running;
 the process is closed (stdin closed, so it exits) once it has been idle for
@@ -49,7 +51,6 @@ logger = logging.getLogger(__name__)
 
 READ_SIZE = 64 * 1024
 CONTROL_TIMEOUT = 15.0   # seconds to wait for a control_response
-SETTLE_TIMEOUT = 20.0    # seconds an interrupted turn has to end before a new one goes in
 
 
 async def _direct(coro):
@@ -65,8 +66,6 @@ class LiveTurn:
         self.prompted = prompted
         self.session_id: str | None = None
         self.started = False
-        self.abandoned = False      # its reader went away: interrupt it when it runs
-        self.interrupted = False
         self._done = asyncio.Event()
         self._queue: asyncio.Queue[HarnessEvent] = asyncio.Queue()
 
@@ -117,7 +116,6 @@ class ClaudeProcess:
         self._controls: dict[str, asyncio.Future] = {}
         self._tail: list[str] = []
         self._last = time.monotonic()
-        self._loop: asyncio.AbstractEventLoop | None = None
         self._tasks: list[asyncio.Task] = []
         self._write_lock = asyncio.Lock()
 
@@ -128,15 +126,10 @@ class ClaudeProcess:
 
     async def _start(self) -> None:
         session = self.executor.session
-        self._loop = asyncio.get_running_loop()
         self._stream = await session.sandbox.open_exec(
             self.argv, cwd=self.cwd, env={**session.base_env(), **self.executor.extra_env, **self.env})
         self.alive = True
         self._tasks = [asyncio.ensure_future(self._read()), asyncio.ensure_future(self._idle_watch())]
-
-    def soon(self, coro) -> None:
-        """Run ``coro`` on the process's loop, from any thread, without waiting."""
-        asyncio.run_coroutine_threadsafe(coro, self._loop)
 
     @property
     def busy(self) -> bool:
@@ -154,37 +147,9 @@ class ClaudeProcess:
                            "parent_tool_use_id": None, "message": {"role": "user", "content": prompt}})
         return turn
 
-    async def settle(self) -> None:
-        """Before a new question: interrupt a running prompted turn and let it end.
-        A running unprompted turn is left alone (the new message queues behind it)."""
-        await self.executor.run(self._settle())
-
-    async def _settle(self) -> None:
-        turn = self._current
-        if turn is None or not turn.prompted or turn._done.is_set():
-            return
-        await self._interrupt(turn)
-        try:
-            await asyncio.wait_for(turn._done.wait(), SETTLE_TIMEOUT)
-        except asyncio.TimeoutError:
-            logger.warning("claude: an interrupted turn didn't end in %ss", SETTLE_TIMEOUT)
-
-    async def interrupt(self, turn: LiveTurn | None = None) -> bool:
-        """Interrupt ``turn`` if it's running (any running turn if None); one not
-        started yet is interrupted as soon as it starts."""
-        return await self.executor.run(self._interrupt(turn))
-
-    async def _interrupt(self, turn: LiveTurn | None = None) -> bool:
-        if turn is not None and not turn.started:
-            turn.abandoned = True
-            return True
-        if turn is not None and (turn is not self._current or turn._done.is_set()):
-            return True
-        if turn is not None:
-            if turn.interrupted:
-                return True
-            turn.interrupted = True
-        response = await self._control({"subtype": "interrupt"})
+    async def interrupt(self) -> bool:
+        """Stop the running turn; the process and its background tasks keep running."""
+        response = await self.executor.run(self._control({"subtype": "interrupt"}))
         return response is not None and response.get("subtype") == "success"
 
     async def set_model(self, model: str) -> bool:
@@ -335,8 +300,6 @@ class ClaudeProcess:
                 current.put(HarnessEvent("result", session_id=self.session_id, data={"continued_by": turn.uuid}))
             turn.started = True
             self._current = turn
-            if turn.abandoned:
-                asyncio.ensure_future(self._interrupt(turn))
         elif state != "queued":
             self._turns.pop(turn.uuid, None)
             if turn is not self._current and not turn._done.is_set():

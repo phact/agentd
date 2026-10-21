@@ -8,8 +8,8 @@ the real credential; the sandbox holds a placeholder. Permissions are
 By default a conversation keeps one ``claude`` process
 (:mod:`agentd.harness.claude_live`): a turn is a message on its stdin, so
 background tasks survive between turns, and the turns the CLI starts on its
-own when one finishes go to ``on_unprompted``. Cancelling a turn interrupts
-it; the process stays. A process idle for ``idle_minutes`` with no
+own when one finishes go to ``on_unprompted``. A new question while a turn
+runs is folded into it; a turn whose reader went away runs to its end. A process idle for ``idle_minutes`` with no
 background tasks is closed and the next turn resumes it with ``--resume``.
 A model change is applied with ``set_model``. With ``persistent=False``
 each turn is its own ``claude -p`` run, ended when the turn is.
@@ -95,15 +95,9 @@ class ClaudeCodeHarness:
 
         self._caller_loop = asyncio.get_running_loop()
         proc = await self._process(session, model=model, resume=resume, append_system_prompt=append_system_prompt)
-        await proc.settle()
         turn = await proc.send(prompt)
-        try:
-            async for event in turn.events():
-                yield event
-        finally:
-            if not turn.finished and proc.alive:
-                # Abandoned (cancelled): interrupt the turn, keep the process and its background tasks.
-                proc.soon(proc._interrupt(turn))
+        async for event in turn.events():
+            yield event
 
     async def _process(self, session, *, model, resume, append_system_prompt) -> ClaudeProcess:
         """The conversation's live process (``resume``'s), else a new one."""
