@@ -478,6 +478,27 @@ _LOGIN_FIELDS_JS = r"""
 
 _GRANTED = ("once", "session", "always")
 
+# The box that has focus (through same-origin iframes), if it's one you type into: its input
+# type ("text", "email", "password", "number", ...) and where it is (top, bottom: CSS px of the
+# viewport); null when there's none (or it's in another site's frame).
+_EDITING_JS = r"""
+(() => {
+  let d = document, e = d.activeElement, dy = 0;
+  for (let i = 0; i < 8 && e && e.tagName === 'IFRAME'; i++) {
+    dy += e.getBoundingClientRect().top; d = e.contentDocument; e = d && d.activeElement;
+  }
+  if (!e || e.disabled || e.readOnly) return null;
+  let type = 'text';
+  if (e.tagName === 'INPUT') {
+    const t = (e.type || 'text').toLowerCase();
+    if (['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'range', 'color', 'hidden'].includes(t)) return null;
+    type = ['numeric', 'decimal'].includes((e.inputMode || '').toLowerCase()) ? 'number' : t;
+  } else if (!(e.isContentEditable || e.tagName === 'TEXTAREA')) return null;
+  const r = e.getBoundingClientRect();
+  return {type, top: dy + r.top, bottom: dy + r.bottom};
+})()
+"""
+
 
 @dataclass
 class Browser:
@@ -526,6 +547,8 @@ class Browser:
     _actions: deque = field(default_factory=lambda: deque(maxlen=100), repr=False)  # recent tools and their why
     _watchers: list = field(default_factory=list, repr=False)             # live() queues
     _cast: tuple | None = field(default=None, repr=False)                 # (session, settings) being screencast
+    _screen: tuple | None = field(default=None, repr=False)               # (width, height, scale) of the hand-off's screen
+    _fitted: dict[str, tuple] = field(default_factory=dict, repr=False)   # tab session -> the viewport it's sized to
     _blocked: list[str] = field(default_factory=list, repr=False)
     _lock: asyncio.Lock | None = field(default=None, repr=False)
 
@@ -1135,6 +1158,7 @@ class Browser:
             shutil.rmtree(self._profile, ignore_errors=True)
             self._profile = None
         self._pages, self._frames, self._dialogs = {}, {}, {}
+        self._fitted, self._screen = {}, None
         self._refs, self._nodes, self._ref_doc, self._chooser, self._cast = {}, {}, None, None, None
         self._login_grants.clear()  # "session" approvals end with the session
         self._site_grants.clear()
@@ -1908,6 +1932,9 @@ class Browser:
             status = await self.approvals.wait(approval.id, timeout=60 * max(1, int(minutes or 10)))
         finally:
             self._human = None
+            self._screen = None
+            with contextlib.suppress(RuntimeError, ConnectionError, asyncio.TimeoutError):
+                await self._fit()  # the window's own size again, before the agent looks
         a = self.approvals.items.get(approval.id)
         if a is not None and a.status == "pending":
             a.status = "expired"  # nobody answered in time: off the approver's list
@@ -1920,7 +1947,9 @@ class Browser:
     async def human_input(self, event: dict[str, Any]) -> None:
         """Input from the person a step was handed to (only while that hand-off is pending), in CSS
         px of the viewport: tap, long_press (a right click), drag (points), scroll (dx, dy), text,
-        key (chords as browser_key), back, dialog (accept, text). Typed text is never logged."""
+        key (chords as browser_key), back, dialog (accept, text), viewport (width, height in CSS px,
+        scale: the person's screen; the page is laid out for it, its mobile layout, until the
+        hand-off ends). Typed text is never logged."""
         if self._pipe is None or not self._human_pending():
             raise BrowserAccessError("no hand-off in progress: a person acts in the browser only after "
                                      "browser_ask_human")
@@ -1945,6 +1974,15 @@ class Browser:
                 await self._key(str(event.get("keys") or ""))
             elif kind == "back":
                 await self._history(-1)
+            elif kind == "viewport":
+                w, h = int(event["width"]), int(event["height"])
+                if not (200 <= w <= 2000 and 200 <= h <= 3000):
+                    raise ValueError("a viewport is 200-2000 by 200-3000 CSS px")
+                self._screen = (w, h, min(4.0, max(1.0, float(event.get("scale") or 2))))
+                await self._fit()
+                # A phone's keyboard coming up shrinks it: keep the box being typed into in view.
+                await self._value("(() => { const e = document.activeElement;"
+                                  " if (e && e !== document.body) e.scrollIntoView({block: 'nearest'}); })()")
             elif kind == "dialog":
                 session = self._dialog_session()
                 if session is None:
@@ -1975,6 +2013,7 @@ class Browser:
                     await self._check()
                 except BrowserAccessError:
                     return
+                await self._fit()
                 if self._cast is None or self._cast[0] != self._session:
                     await self._start_cast(max_width, quality)
                 try:
@@ -1986,6 +2025,31 @@ class Browser:
             self._watchers.remove(queue)
             if not self._watchers:
                 await self._stop_cast()
+                with contextlib.suppress(RuntimeError, ConnectionError, asyncio.TimeoutError):
+                    await self._fit()
+
+    async def _fit(self) -> None:
+        """Lay the current tab out for the screen of the person a step is handed to (while the
+        hand-off is pending: a phone reconnecting keeps it), else at the window's own size."""
+        if self._pipe is None:
+            self._fitted.clear()
+            return
+        want = self._screen if self._screen and self._human_pending() else None
+        for session in [s for s in self._fitted if want is None or s != self._session]:
+            del self._fitted[session]
+            with contextlib.suppress(RuntimeError):  # a tab that's gone
+                await self._pipe.send("Emulation.clearDeviceMetricsOverride", {}, session)
+        if want is None or self._fitted.get(self._session) == want:
+            return  # (a new size replaces the old in place: clearing it first would lay the page out
+            # at the window's size in between, and pages drop focus on that)
+        w, h, scale = want
+        await self._pipe.send("Emulation.setDeviceMetricsOverride", {
+            "width": w, "height": h, "deviceScaleFactor": scale, "mobile": True, "screenWidth": w, "screenHeight": h,
+            "screenOrientation": {"type": "portraitPrimary" if h >= w else "landscapePrimary",
+                                  "angle": 0 if h >= w else 90}}, self._session)
+        self._fitted[self._session] = want
+        if self._cast is not None and self._cast[0] == self._session:
+            await self._start_cast(*self._cast[1])  # its frames at the new size
 
     async def _start_cast(self, max_width: int, quality: int) -> None:
         await self._stop_cast()
@@ -2017,12 +2081,18 @@ class Browser:
         with contextlib.suppress(RuntimeError, ConnectionError, asyncio.TimeoutError):
             info = (await self._pipe.send("Target.getTargetInfo", {"targetId": self._page_target}))["targetInfo"]
         last = self._actions[-1] if self._actions else None
+        human = self._human_pending()
+        editing: dict = {}
+        if human:  # so the person's phone brings up its keyboard (the right one) and keeps the box in view
+            with contextlib.suppress(RuntimeError, ConnectionError, asyncio.TimeoutError, _DialogOpen):
+                editing = await self._value(_EDITING_JS) or {}
         return {"jpeg": data, "width": width, "height": height, "css_width": meta.get("deviceWidth"),
                 "css_height": meta.get("deviceHeight"),
                 "scroll": [meta.get("scrollOffsetX", 0), meta.get("scrollOffsetY", 0)],
                 "url": host_secrets.scrub(info.get("url")), "title": host_secrets.scrub(info.get("title")),
                 "action": host_secrets.scrub(last), "dialog": host_secrets.scrub(self._open_dialog()),
-                "human": self._human_pending()}
+                "human": human, "editing": editing.get("type", ""),
+                "editing_box": [editing["top"], editing["bottom"]] if editing else None}
 
     # ------------------------------------------------------------------ #
     # Tabs

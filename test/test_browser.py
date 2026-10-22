@@ -1099,12 +1099,53 @@ def test_live_hand_off_to_a_person(tmp_path, caplog):
             await b.human_input({"type": "tap", "x": code[0], "y": code[1]})
             await b.human_input({"type": "text", "text": "secret-typed-123"})
             assert await b._value("code.value") == "secret-typed-123"
-            frame = await asyncio.wait_for(frames.__anext__(), 10)
-            assert frame["human"] is True
+            for _ in range(20):  # the phone knows a password box has focus (its keyboard comes up)
+                frame = await asyncio.wait_for(frames.__anext__(), 10)
+                if frame["editing"]:
+                    break
+            assert frame["human"] is True and frame["editing"] == "password", frame["editing"]
+            assert frame["editing_box"][1] > frame["editing_box"][0] > 0, "where it is, to keep it in view"
+
+            # The person's phone: the page is laid out for its screen (its mobile layout), and
+            # taps land in that layout.
+            desk = await b._value("innerWidth")
+            with pytest.raises(ValueError, match="viewport"):
+                await b.human_input({"type": "viewport", "width": 50, "height": 700})
+            await b.human_input({"type": "viewport", "width": 390, "height": 700, "scale": 3})
+            for _ in range(20):
+                frame = await asyncio.wait_for(frames.__anext__(), 10)
+                if frame["css_width"] == 390:
+                    break
+            assert frame["css_width"] == 390 and frame["css_height"] == 700, frame
+            # No viewport tag: the 980 px layout a phone gives such a page, shown zoomed out;
+            # a tap at a point on the picture lands there.
+            assert await b._value("innerWidth") == 980
+            state["hits"].clear()
+            k = await b._value("visualViewport.scale")
+            press = await b._value("(() => { const r = document.querySelector('button').getBoundingClientRect();"
+                                   " return [r.left + r.width / 2, r.top + r.height / 2]; })()")
+            await b.human_input({"type": "tap", "x": press[0] * k, "y": press[1] * k})
+            assert await _hits(state, "human")
+            # A mobile site (its viewport tag): laid out at the phone's width.
+            await b._value("document.head.insertAdjacentHTML('beforeend', "
+                           "'<meta name=viewport content=\"width=device-width, initial-scale=1\">')")
+            await asyncio.sleep(0.3)
+            assert await b._value("[innerWidth, matchMedia('(max-width: 500px)').matches]") == [390, True]
+            state["hits"].clear()
+            press = await b._value("(() => { const r = document.querySelector('button').getBoundingClientRect();"
+                                   " return [r.left + r.width / 2, r.top + r.height / 2]; })()")
+            await b.human_input({"type": "tap", "x": press[0], "y": press[1]})
+            assert await _hits(state, "human")
+            for _ in range(20):
+                frame = await asyncio.wait_for(frames.__anext__(), 10)
+                if not frame["editing"]:
+                    break
+            assert frame["editing"] == "", "a button has focus now"
 
             approvals.decide(a.id, "once", note="all done")
             r = await asyncio.wait_for(ask, 5)
             assert r["status"] == "done" and r["note"] == "all done" and r["title"] == "Human"
+            assert await b._value("innerWidth") == desk, "the window's own size again for the agent"
             assert "secret-typed-123" not in json.dumps(r), "a password's value is never read"
             with pytest.raises(br.BrowserAccessError, match="no hand-off"):
                 await b.human_input({"type": "tap", "x": 10, "y": 10})
