@@ -51,7 +51,7 @@ def _free_port():
         return s.getsockname()[1]
 
 
-async def _chat_server(seen):
+async def _chat_server(seen, call_name="exec_command"):
     """A chat-completions-only server: a tool call first, then text using the tool's output."""
     async def chat(request):
         body = await request.json()
@@ -59,7 +59,7 @@ async def _chat_server(seen):
         tool = next((m for m in body["messages"] if m["role"] == "tool"), None)
         if tool is None:
             msg = {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function",
-                   "function": {"name": "exec_command", "arguments": json.dumps({"cmd": "echo ok"})}}]}
+                   "function": {"name": call_name, "arguments": json.dumps({"cmd": "echo ok"})}}]}
             finish = "tool_calls"
         else:
             msg, finish = {"role": "assistant", "content": f"tool said {tool['content']}"}, "stop"
@@ -145,6 +145,95 @@ def test_translated_upstream_errors_become_response_failed():
     asyncio.run(main())
 
 
+NAMESPACED = [{"type": "function", "name": "exec_command", "parameters": {"type": "object"}},
+              {"type": "namespace", "name": "mcp__agentd", "description": "Rosey's tools",
+               "tools": [{"type": "function", "name": "set_timer", "parameters": {"type": "object"}},
+                         {"type": "function", "name": "set_alarm", "description": "an alarm",
+                          "parameters": {"type": "object"}}]}]
+
+
+def test_namespace_tools_go_to_other_servers_as_function_tools():
+    """Codex groups MCP tools as namespace tools, which servers other than OpenAI's
+    refuse: they get plain function tools, and the calls come back namespaced."""
+    async def main():
+        seen = []
+        call = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "mcp__agentd__set_timer",
+                "arguments": "{}"}
+
+        async def responses(request):
+            body = await request.json()
+            seen.append(body)
+            if not body.get("stream"):
+                return web.json_response({"id": "r1", "status": "completed", "output": [call]})
+            r = web.StreamResponse(headers={"content-type": "text/event-stream"})
+            await r.prepare(request)
+            events = [{"type": "response.output_item.done", "output_index": 0, "item": call},
+                      {"type": "response.completed", "response": {"id": "r1", "output": [call]}}]
+            wire = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+            for i in range(0, len(wire), 7):  # events split across chunks
+                await r.write(wire[i:i + 7])
+            await r.write_eof()
+            return r
+        app = web.Application()
+        app.router.add_post("/v1/responses", responses)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        port = _free_port()
+        await web.TCPSite(runner, "127.0.0.1", port).start()
+        sock = Path(tempfile.mkdtemp(dir="/tmp")) / "p.sock"
+        proxy = ModelProxy(sock, NoCredentials(), f"http://127.0.0.1:{port}", ("/v1/",), flatten_namespaces=True)
+        await proxy.start()
+        try:
+            earlier = [{"type": "function_call", "call_id": "call_0", "namespace": "mcp__agentd", "name": "set_alarm",
+                        "arguments": "{}"},
+                       {"type": "function_call_output", "call_id": "call_0", "output": "ok"}]
+            async with aiohttp.ClientSession(connector=aiohttp.UnixConnector(path=str(sock))) as http:
+                body = {"model": "m", "stream": True, "tools": NAMESPACED, "input": earlier}
+                async with http.post("http://x/v1/responses", json=body) as r:
+                    text = await r.text()
+                events = [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: ")]
+                async with http.post("http://x/v1/responses", json=dict(body, stream=False)) as r:
+                    data = await r.json()
+            assert [(t["type"], t["name"]) for t in seen[0]["tools"]] == [
+                ("function", "exec_command"), ("function", "mcp__agentd__set_timer"),
+                ("function", "mcp__agentd__set_alarm")]
+            assert [t.get("description") for t in seen[0]["tools"][1:]] == ["Rosey's tools", "an alarm"]
+            assert seen[0]["input"][0]["name"] == "mcp__agentd__set_alarm" and "namespace" not in seen[0]["input"][0]
+            restored = dict(call, namespace="mcp__agentd", name="set_timer")
+            assert [e["type"] for e in events] == ["response.output_item.done", "response.completed"]
+            assert events[0]["item"] == restored and events[1]["response"]["output"] == [restored]
+            assert data["output"] == [restored]
+        finally:
+            await proxy.stop()
+            await runner.cleanup()
+
+    asyncio.run(main())
+
+
+def test_namespace_tools_through_the_chat_translation():
+    async def main():
+        seen = []
+        server, port = await _chat_server(seen, "mcp__x__exec_command")
+        sock = Path(tempfile.mkdtemp(dir="/tmp")) / "p.sock"
+        proxy = ModelProxy(sock, NoCredentials(), f"http://127.0.0.1:{port}", ("/v1/",),
+                           responses_via_chat=f"http://127.0.0.1:{port}/v1")
+        await proxy.start()
+        try:
+            tools = [{"type": "namespace", "name": "mcp__x", "description": "",
+                      "tools": [{"type": "function", "name": "exec_command", "description": "run",
+                                 "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}]}]
+            async with aiohttp.ClientSession(connector=aiohttp.UnixConnector(path=str(sock))) as http:
+                async with http.post("http://x/v1/responses", json={"model": "m", "tools": tools, "input": "go"}) as r:
+                    data = await r.json()
+            assert [t["function"]["name"] for t in seen[0]["body"]["tools"]] == ["mcp__x__exec_command"]
+            assert data["output"][0]["namespace"] == "mcp__x" and data["output"][0]["name"] == "exec_command"
+        finally:
+            await proxy.stop()
+            await server.cleanup()
+
+    asyncio.run(main())
+
+
 @pytest.mark.skipif(not os.environ.get("AGENTD_LIVE"), reason="set AGENTD_LIVE=1 for live sandbox tests")
 def test_live_codex_on_a_chat_upstream():
     """Codex in a sandbox on a chat-only upstream: runs a command through it, with web search and multi-agent off."""
@@ -204,6 +293,39 @@ def test_anthropic_proxy_only_forwards_model_calls():
                     async with http.post("http://x" + path, json={}) as r:
                         assert r.status == status, path
             assert seen == ["/v1/messages", "/v1/messages/count_tokens", "/v1/models"]
+        finally:
+            await proxy.stop()
+            await runner.cleanup()
+
+    asyncio.run(main())
+
+
+def test_compressed_requests_pass_through_as_sent():
+    """Codex zstd-compresses its ChatGPT requests: the proxy sends them on untouched."""
+    import gzip
+
+    async def main():
+        seen = []
+
+        async def any_path(request):
+            seen.append((request.headers.get("content-encoding"), await request.read()))
+            return web.json_response({})
+        app = web.Application()
+        app.router.add_route("*", "/{path:.*}", any_path)
+        runner = web.AppRunner(app, auto_decompress=False)
+        await runner.setup()
+        port = _free_port()
+        await web.TCPSite(runner, "127.0.0.1", port).start()
+        sock = Path(tempfile.mkdtemp(dir="/tmp")) / "p.sock"
+        proxy = ModelProxy(sock, NoCredentials(), f"http://127.0.0.1:{port}", ("/v1/",), flatten_namespaces=True)
+        await proxy.start()
+        try:
+            body = gzip.compress(json.dumps({"model": "m", "tools": NAMESPACED}).encode())
+            async with aiohttp.ClientSession(connector=aiohttp.UnixConnector(path=str(sock))) as http:
+                async with http.post("http://x/v1/responses", data=body,
+                                     headers={"content-encoding": "gzip", "content-type": "application/json"}) as r:
+                    assert r.status == 200
+            assert seen == [("gzip", body)]
         finally:
             await proxy.stop()
             await runner.cleanup()

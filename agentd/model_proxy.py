@@ -21,7 +21,12 @@ Subscription tokens are re-read from the host's store when they change or
 near expiry; the proxy never refreshes them itself, because refresh tokens
 rotate and doing so would log out the host's own CLI. Near expiry, the Claude
 login is renewed by running a tiny ``claude -p`` on the host: Claude Code
-refreshes its own login and saves it, and agentd reads it again.
+refreshes its own login and saves it, and agentd reads it again. The Codex
+login likewise, with ``codex exec``.
+
+For an OpenAI-compatible server other than OpenAI's (a :class:`ModelUpstream`),
+the proxy lists Codex's ``namespace`` tools as plain function tools, which such
+servers require, and puts the namespace back on the calls in the reply.
 """
 from __future__ import annotations
 
@@ -29,6 +34,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -36,7 +42,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -254,13 +260,37 @@ class ModelUpstream:
         return BearerCredentials(key) if key else NoCredentials()
 
 
+def host_codex() -> str | None:
+    """The host's ``codex`` CLI (on PATH, or where its installer puts it)."""
+    found = shutil.which("codex")
+    if found:
+        return found
+    default = Path.home() / ".local" / "bin" / "codex"
+    return str(default) if os.access(default, os.X_OK) else None
+
+
 class CodexChatGPTCredentials:
-    """The Codex CLI's ChatGPT login, read from the host's ``auth.json``."""
+    """The Codex CLI's ChatGPT login, read from the host's ``auth.json``.
+
+    Renewed like the Claude login: near expiry agentd runs a tiny ``codex exec``
+    on the host, which refreshes the login (one last refreshed over 8 days ago,
+    or one the backend refuses) and saves it; the next request reads it again."""
+
+    REFRESH_MARGIN_S = 86400  # the access token lives about 10 days
+    RENEW_EVERY_S = 600
+    RENEW_TIMEOUT_S = 120
+    RENEW_ARGV = ("exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "Reply with just: ok")
+    # So the CLI uses its login, not a key or another endpoint.
+    RENEW_UNSET = ("OPENAI_API_KEY", "OPENAI_BASE_URL")
+    # One renewal at a time for each auth.json, however many proxies read it.
+    _renewing: dict[Path, asyncio.Future] = {}
+    _renewed_at: dict[Path, float] = {}
 
     def __init__(self, codex_home: Path | None = None):
         self.path = Path(codex_home or os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "auth.json"
         self._mtime = None
         self._tokens: dict | None = None
+        self.renewals = 0  # times this one ran the host CLI
 
     def claims(self) -> dict:
         """Non-secret account claims (plan, account id) for the sandbox's placeholder login."""
@@ -274,12 +304,55 @@ class CodexChatGPTCredentials:
     async def apply(self, headers: dict[str, str]) -> None:
         tokens = self._load()
         exp = _jwt_claims(tokens["access_token"]).get("exp", 0)
+        if exp and time.time() >= exp - self.REFRESH_MARGIN_S:
+            renewing = self._renewal()
+            if renewing is not None and time.time() >= exp:
+                await asyncio.shield(renewing)
+                tokens = self._load()
+                exp = _jwt_claims(tokens["access_token"]).get("exp", 0)
         if exp and time.time() >= exp:
             self._mtime = None  # maybe the host CLI refreshed since; re-read next time
             raise CredentialError("Codex ChatGPT login has expired; run `codex` on the host to refresh it")
         headers["authorization"] = f"Bearer {tokens['access_token']}"
         if tokens.get("account_id"):
             headers["chatgpt-account-id"] = tokens["account_id"]
+
+    def _renewal(self) -> asyncio.Future | None:
+        """The renewal running for this login, started if it's due."""
+        renewing = self._renewing.get(self.path)
+        if renewing is None and time.time() - self._renewed_at.get(self.path, 0) >= self.RENEW_EVERY_S:
+            self._renewed_at[self.path] = time.time()
+            renewing = self._renewing[self.path] = asyncio.ensure_future(self._renew())
+        return renewing
+
+    async def _renew(self) -> None:
+        """Run the host's ``codex`` so it renews its login."""
+        try:
+            codex = host_codex()
+            if codex is None:
+                logger.warning("Codex login expires soon and there is no `codex` on the host to renew it")
+                return
+            env = {k: v for k, v in os.environ.items() if k not in self.RENEW_UNSET}
+            env["CODEX_HOME"] = str(self.path.parent)
+            logger.info("Codex login expires soon; running %s to renew it", codex)
+            self.renewals += 1
+            proc = await asyncio.create_subprocess_exec(
+                codex, *self.RENEW_ARGV, cwd=tempfile.gettempdir(), env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            try:
+                _, err = await asyncio.wait_for(proc.communicate(), self.RENEW_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                logger.warning("codex didn't renew the login within %ss", self.RENEW_TIMEOUT_S)
+            else:
+                if proc.returncode:
+                    logger.warning("codex exited %s renewing the login: %s", proc.returncode,
+                                   err.decode(errors="replace").strip()[-500:])
+        except Exception:  # noqa: BLE001
+            logger.exception("renewing the Codex login failed")
+        finally:
+            self._renewing.pop(self.path, None)
 
     def _load(self) -> dict:
         try:
@@ -324,6 +397,87 @@ def default_openai_upstream() -> tuple[str, Credentials, tuple[str, ...]]:
     return CHATGPT_BACKEND, CodexChatGPTCredentials(), ("/backend-api/codex/", "/backend-api/wham/accounts/check")
 
 
+def _flatten_namespaces(body: dict) -> dict[str, tuple[str, str]]:
+    """List a Responses request's ``namespace`` tools (Codex groups MCP tools, and some
+    of its own, that way) as plain function tools named ``<namespace>__<name>``, and
+    rename earlier calls in ``input`` to match, in place. Returns flat name ->
+    (namespace, name), for :class:`_RestoreNamespaces`."""
+    names: dict[str, tuple[str, str]] = {}
+    if isinstance(body.get("tools"), list):
+        tools = []
+        for tool in body["tools"]:
+            if not (isinstance(tool, dict) and tool.get("type") == "namespace"):
+                tools.append(tool)
+                continue
+            for sub in tool.get("tools") or []:
+                flat = f"{tool['name']}__{sub['name']}"
+                names[flat] = (tool["name"], sub["name"])
+                tools.append(dict(sub, name=flat, description=sub.get("description") or tool.get("description", "")))
+        body["tools"] = tools
+    if isinstance(body.get("input"), list):
+        for item in body["input"]:
+            if isinstance(item, dict) and item.get("type") == "function_call" and item.get("namespace"):
+                ns, name = item.pop("namespace"), item["name"]
+                item["name"] = flat = f"{ns}__{name}"
+                names[flat] = (ns, name)
+    return names
+
+
+def _restore_call(item: Any, names: dict[str, tuple[str, str]]) -> Any:
+    if isinstance(item, dict) and item.get("type") == "function_call" and item.get("name") in names:
+        ns, name = names[item["name"]]
+        return dict(item, namespace=ns, name=name)
+    return item
+
+
+class _RestoreNamespaces:
+    """Puts the namespace back on function calls in a Responses reply, whether
+    streamed (server-sent events, fed as they arrive) or one JSON body."""
+
+    def __init__(self, names: dict[str, tuple[str, str]]):
+        self.names = names
+        self._buf = b""
+
+    def fix(self, data: dict) -> dict:
+        if "item" in data:
+            data["item"] = _restore_call(data["item"], self.names)
+        response = data["response"] if isinstance(data.get("response"), dict) else data
+        if isinstance(response.get("output"), list):
+            response["output"] = [_restore_call(i, self.names) for i in response["output"]]
+        return data
+
+    def body(self, raw: bytes) -> bytes:
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return raw
+        return json.dumps(self.fix(data)).encode() if isinstance(data, dict) else raw
+
+    def feed(self, chunk: bytes) -> bytes:
+        self._buf += chunk
+        out = []
+        while (end := re.search(rb"\r?\n\r?\n", self._buf)) is not None:
+            out.append(self._event(self._buf[:end.start()]) + b"\n\n")
+            self._buf = self._buf[end.end():]
+        return b"".join(out)
+
+    def flush(self) -> bytes:
+        rest, self._buf = self._buf, b""
+        return self._event(rest) if rest.strip() else rest
+
+    def _event(self, block: bytes) -> bytes:
+        lines = block.split(b"\n")
+        for i, line in enumerate(lines):
+            if line.startswith(b"data:"):
+                try:
+                    data = json.loads(line[5:])
+                except ValueError:
+                    continue
+                if isinstance(data, dict):
+                    lines[i] = b"data: " + json.dumps(self.fix(data)).encode()
+        return b"\n".join(lines)
+
+
 class ModelProxy:
     """Reverse proxy that adds credentials and forwards to one upstream API."""
 
@@ -336,14 +490,20 @@ class ModelProxy:
         blocked_prefixes: tuple[str, ...] = ("/v1/messages/batches",),
         ssl_context=None,
         responses_via_chat: str | None = None,
+        flatten_namespaces: bool = False,
     ):
         """``ssl_context``: terminate TLS on the socket (for sandbox clients that
         must see the real ``https://`` hostname; see agentd.sandbox.tls).
 
         ``responses_via_chat``: the upstream base URL (e.g. ``http://host/v1``)
         of a server that only speaks chat completions; ``POST .../responses``
-        is then answered by translating to it (see :meth:`_responses_via_chat`)."""
+        is then answered by translating to it (see :meth:`_responses_via_chat`).
+
+        ``flatten_namespaces``: the upstream takes only function tools (any server
+        but OpenAI's); Codex's ``namespace`` tools are sent as function tools and
+        the calls in the reply get their namespace back."""
         self.responses_via_chat = responses_via_chat
+        self.flatten_namespaces = flatten_namespaces
         self.socket_path = Path(socket_path)
         self.credentials = credentials
         self.upstream = upstream.rstrip("/")
@@ -360,7 +520,8 @@ class ModelProxy:
         )
         app = web.Application(client_max_size=64 * 1024 * 1024)
         app.router.add_route("*", "/{path:.*}", self._handle)
-        self._runner = web.AppRunner(app)
+        # Requests too: Codex zstd-compresses its ChatGPT requests, sent on as they came.
+        self._runner = web.AppRunner(app, auto_decompress=False)
         await self._runner.setup()
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
         self.socket_path.unlink(missing_ok=True)
@@ -394,6 +555,7 @@ class ModelProxy:
         import litellm
 
         body = await request.json()
+        names = _flatten_namespaces(body)
         headers: dict[str, str] = {}
         try:
             await self.credentials.apply(headers)
@@ -418,7 +580,7 @@ class ModelProxy:
                     if not parts:
                         continue  # litellm adds an empty message next to tool calls
                     item = dict(item, content=parts)
-                items.append(item)
+                items.append(_restore_call(item, names))
             data["output"] = items
             return data
 
@@ -489,6 +651,17 @@ class ModelProxy:
                 status=401,
             )
         body = await request.read()
+        restore = None
+        if (self.flatten_namespaces and request.method == "POST" and path.rstrip("/").endswith("/responses")
+                and "content-encoding" not in headers):
+            try:
+                parsed = json.loads(body)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict) and (names := _flatten_namespaces(parsed)):
+                body = json.dumps(parsed).encode()
+                restore = _RestoreNamespaces(names)
+                headers.pop("accept-encoding", None)  # the reply is rewritten, so it must come plain
         url = self.upstream + str(request.rel_url)
         logger.info("model proxy: %s %s", request.method, path)
         # aiohttp would add its own Accept-Encoding; with auto_decompress off that
@@ -502,8 +675,15 @@ class ModelProxy:
                     response.headers.add(k, v)
             await response.prepare(request)
             try:
-                async for chunk in upstream.content.iter_any():
-                    await response.write(chunk)
+                if restore is None:
+                    async for chunk in upstream.content.iter_any():
+                        await response.write(chunk)
+                elif "text/event-stream" in upstream.headers.get("content-type", ""):
+                    async for chunk in upstream.content.iter_any():
+                        await response.write(restore.feed(chunk))
+                    await response.write(restore.flush())
+                else:
+                    await response.write(restore.body(await upstream.read()))
                 await response.write_eof()
             except (ConnectionResetError, aiohttp.ClientConnectionResetError):
                 logger.debug("model proxy: client went away during %s %s", request.method, path)

@@ -215,6 +215,7 @@ class SandboxSession:
                 upstream.origin,
                 (upstream.path + "/",),
                 responses_via_chat=upstream.base_url.rstrip("/") if upstream.api == "chat" else None,
+                flatten_namespaces=True,
             )
             await proxy.start()
             self._proxies.append(proxy)
