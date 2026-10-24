@@ -129,6 +129,9 @@ class CodexHarness:
             base_url = f"{base}/v1"
         config = f"openai_base_url = {json.dumps(base_url)}\n" if base_url else ""
         config += f"\n[projects.{json.dumps(str(session.workspace))}]\ntrust_level = \"trusted\"\n"
+        # Codex's usage metrics go straight to ab.chatgpt.com, not through the
+        # model proxy: each run would ask the person to let the sandbox reach it.
+        config += "\n[analytics]\nenabled = false\n"
         return {"config.toml": config, "auth.json": json.dumps(auth)}
 
     async def prepare(self, cwd) -> SandboxSession:
