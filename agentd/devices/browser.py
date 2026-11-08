@@ -477,6 +477,16 @@ _LOGIN_FIELDS_JS = r"""
 """
 
 _GRANTED = ("once", "session", "always")
+# What a page loaded, by CDP resource type, for the person approving.
+_RESOURCE = {"Document": "a frame", "Image": "an image", "Script": "a script", "XHR": "a request", "Fetch": "a request",
+             "Ping": "a tracking ping", "Stylesheet": "a stylesheet", "Font": "a font", "Media": "media"}
+
+
+def _short_url(url: str) -> str:
+    """Scheme, host and path: no query (long, and can carry ids), at most 120 characters."""
+    u = urlsplit(url)
+    shown = f"{u.scheme}://{u.netloc}{u.path}"
+    return shown if len(shown) <= 120 else shown[:119] + "…"
 
 # The box that has focus (through same-origin iframes), if it's one you type into: its input
 # type ("text", "email", "password", "number", ...) and where it is (top, bottom: CSS px of the
@@ -485,7 +495,10 @@ _EDITING_JS = r"""
 (() => {
   let d = document, e = d.activeElement, dy = 0;
   for (let i = 0; i < 8 && e && e.tagName === 'IFRAME'; i++) {
-    dy += e.getBoundingClientRect().top; d = e.contentDocument; e = d && d.activeElement;
+    const f = e.getBoundingClientRect();
+    // Focus is in another site's iframe (a checkout's card number): where that iframe is.
+    if (!e.contentDocument) return {frame: true, top: dy + f.top, bottom: dy + f.bottom};
+    dy += f.top; d = e.contentDocument; e = d.activeElement;
   }
   if (!e || e.disabled || e.readOnly) return null;
   let type = 'text';
@@ -527,8 +540,8 @@ class Browser:
     _pages: dict[str, str] = field(default_factory=dict, repr=False)            # tab target id -> session
     _login_pending: dict[str, str] = field(default_factory=dict, repr=False)    # site -> approval id
     _login_grants: set[str] = field(default_factory=set, repr=False)           # logins approved for this session
-    _site_pending: dict[str, str] = field(default_factory=dict, repr=False)     # gated site -> approval id
-    _site_grants: set[str] = field(default_factory=set, repr=False)            # gated sites granted this session
+    _site_pending: dict[str, str] = field(default_factory=dict, repr=False)     # gated site or URL -> approval id
+    _site_grants: set[str] = field(default_factory=set, repr=False)            # gated sites, URLs granted this session
     _used: set[str] = field(default_factory=set, repr=False)                   # sites this session reached
     _logged_in: set[str] = field(default_factory=set, repr=False)              # logins filled this session
     _totp_until: dict[str, float] = field(default_factory=dict, repr=False)
@@ -802,39 +815,56 @@ class Browser:
                 sites |= self._login_sites(name)
         return sites
 
-    def _site_granted(self, site: str) -> bool:
-        if site in self._site_grants:
+    def _site_granted(self, site: str, url: str = "") -> bool:
+        """``url``: something a page loaded on its own (see _loaded_on_its_own), granted by
+        itself, or by its site's grant."""
+        entries = [site, url] if url else [site]
+        if any(e in self._site_grants for e in entries):
             return True
         if self.approvals is not None:
-            if site in self.approvals.saved_sites():
+            if any(e in self.approvals.saved_sites() for e in entries):
                 return True
-            a = self.approvals.items.get(self._site_pending.get(site, ""))
-            if a is not None and a.status in _GRANTED:
-                self._site_grants.add(site)  # once and session both last this browser session
-                del self._site_pending[site]
-                return True
+            for e in entries:
+                a = self.approvals.items.get(self._site_pending.get(e, ""))
+                if a is not None and a.status in _GRANTED:
+                    self._site_grants.add(e)  # once and session both last this browser session
+                    del self._site_pending[e]
+                    return True
         for name in self.logins:
             with contextlib.suppress(LookupError, ValueError):
                 if site in self._login_sites(name) and self._login_approved(name):
                     return True
         return False
 
-    def _gate_closed(self, host: str) -> str | None:
-        """The gated site ``host`` belongs to, if this session has no grant for it."""
+    def _gate_closed(self, host: str, url: str = "") -> str | None:
+        """The gated site ``host`` belongs to, if this session has no grant for it (or ``url``)."""
         site = site_of(host)
-        return site if site in self._gated_sites() and not self._site_granted(site) else None
+        return site if site in self._gated_sites() and not self._site_granted(site, url) else None
+
+    def _site_never(self, site: str, url: str = "") -> bool:
+        """The human said never: to the site, or to this URL a page loads on its own."""
+        never = self.approvals.saved_site_denies() if self.approvals is not None else []
+        return site in never or bool(url) and url in never
 
     def _allowlisted(self, host: str) -> bool:
         return self.allow is None or any(fnmatch.fnmatchcase(host, p) for p in self.allow)
 
     def _proxy_allows(self, host: str) -> bool:
         host = host.lower()
-        return self._allowlisted(host) and self._gate_closed(host) is None
+        if not self._allowlisted(host):
+            return False
+        # The proxy sees hosts, not paths: a URL granted on its own opens its exact host here,
+        # and _on_request holds the rest of that host's paths back.
+        urls = [*self._site_grants, *(self.approvals.saved_sites() if self.approvals is not None else [])]
+        return self._gate_closed(host) is None or any(
+            "://" in u and (urlsplit(u).hostname or "") == host for u in urls)
 
     def request_site(self, site: str, reason: str) -> dict[str, Any]:
         site = site_of(site)
         if site not in self._gated_sites() or self._site_granted(site):
             return {"status": "allowed"}
+        if self._site_never(site):
+            return {"status": "never", "message": f"the human said never to using your account on {site}"}
         if self.approvals is None:
             raise BrowserAccessError(f"using your account on {site} needs an approver (none is configured)")
         approval = self.approvals.request("browser_site", "", {"site": site}, reason)
@@ -983,16 +1013,22 @@ class Browser:
         dialog = self._open_dialog()
         if dialog is not None:
             raise _DialogOpen(dialog)
+        self._sync_dialog()  # none is open: a flag left set (its tab or frame went) would refuse everything
         sent = asyncio.ensure_future(self._pipe.send(method, params, session, timeout))
-        opened = asyncio.ensure_future(self._dialog_opened().wait())
-        try:
-            await asyncio.wait({sent, opened}, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            opened.cancel()
-        if sent.done():
-            return sent.result()
+        while True:
+            opened = asyncio.ensure_future(self._dialog_opened().wait())
+            try:
+                await asyncio.wait({sent, opened}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                opened.cancel()
+            if sent.done():
+                return sent.result()
+            dialog = self._open_dialog()
+            if dialog is not None:
+                break
+            self._sync_dialog()  # set, but for no dialog of this tab: keep waiting for the answer
         sent.add_done_callback(_quiet)
-        raise _DialogOpen(self._open_dialog() or {})
+        raise _DialogOpen(dialog)
 
     # ------------------------------------------------------------------ #
     # Dialogs, file choosers, downloads
@@ -1106,11 +1142,26 @@ class Browser:
         if allowed and not local:
             gated = self._gate_closed(host)
             if gated is not None:
+                page = await self._loaded_on_its_own(params, session)
+                where = _short_url(url) if page is not None else ""
+                if where and self._site_granted(gated, where):
+                    gated = None
+            if gated is not None:
                 allowed = False
-                if self.approvals is not None and gated not in self._site_pending:
-                    approval = self.approvals.request("browser_site", "", {"site": gated},
-                                                      f"the agent opened {host}")
-                    self._site_pending[gated] = approval.id
+                entry = where or gated  # what Always and Never would cover (approvals.site_entry)
+                # One question at a time about what pages load from a site on their own.
+                asking = bool(where) and any(
+                    "://" in e and site_of(urlsplit(e).hostname or "") == gated and self.approvals is not None
+                    and getattr(self.approvals.items.get(i), "status", "") == "pending"
+                    for e, i in self._site_pending.items())
+                if (self.approvals is not None and entry not in self._site_pending and not asking
+                        and not self._site_never(gated, where)):
+                    approval = self.approvals.request(
+                        "browser_site", "", {"site": gated, **({"url": where} if where else {})},
+                        f"the agent opened {_short_url(url)}" if page is None else
+                        f"{page or 'a page'} loaded {_RESOURCE.get(params.get('resourceType'), 'a request')} "
+                        f"from {where} on its own (not something the agent opened)")
+                    self._site_pending[entry] = approval.id
         if allowed and not local and host:
             self._note_site(site_of(host))
         try:
@@ -1121,6 +1172,22 @@ class Browser:
                                                             "errorReason": "BlockedByClient"}, session)
         except (RuntimeError, ConnectionError, asyncio.TimeoutError):
             pass
+
+    async def _loaded_on_its_own(self, params: dict, session: str | None) -> str | None:
+        """None if the agent opened this (a tab's own page); else the host of the page that
+        loaded it ("" if that's unknown): an ad tracker on a shopping page, say."""
+        if params.get("resourceType") == "Document" and params.get("frameId") in {self._page_target, *self._pages}:
+            return None
+        referer = next((v for k, v in params.get("request", {}).get("headers", {}).items()
+                        if k.lower() == "referer"), "")
+        if host := urlsplit(referer).hostname:
+            return host
+        tab = self._tab_of(session) or self._session
+        target = next((t for t, s in self._pages.items() if s == tab), self._page_target)
+        with contextlib.suppress(RuntimeError, ConnectionError, asyncio.TimeoutError, KeyError, TypeError):
+            info = (await self._pipe.send("Target.getTargetInfo", {"targetId": target}))["targetInfo"]
+            return urlsplit(info.get("url", "")).hostname or ""
+        return ""
 
     async def close(self) -> dict[str, Any]:
         """Log out of sensitive sites, quit Chrome, and merge the session back into the base
@@ -1162,6 +1229,9 @@ class Browser:
         self._refs, self._nodes, self._ref_doc, self._chooser, self._cast = {}, {}, None, None, None
         self._login_grants.clear()  # "session" approvals end with the session
         self._site_grants.clear()
+        # A Deny lasts the session too: asked about again next time (still pending: still waited on).
+        self._site_pending = {e: i for e, i in self._site_pending.items() if self.approvals is not None
+                              and getattr(self.approvals.items.get(i), "status", "") == "pending"}
         self._used, self._logged_in = set(), set()
         return {"closed": True}
 
@@ -1967,9 +2037,9 @@ class Browser:
             elif kind == "scroll":
                 await self._wheel(float(event["x"]), float(event["y"]), float(event.get("dx") or 0),
                                   float(event.get("dy") or 0))
-            elif kind == "text":
-                for ch in str(event.get("text") or ""):
-                    await self._send("Input.dispatchKeyEvent", {"type": "char", "text": ch})
+            elif kind == "text":  # as a phone's keyboard commits it (sites' own key handlers can drop bare chars)
+                if text := str(event.get("text") or ""):
+                    await self._send("Input.insertText", {"text": text})
             elif kind == "key":
                 await self._key(str(event.get("keys") or ""))
             elif kind == "back":
@@ -2086,6 +2156,16 @@ class Browser:
         if human:  # so the person's phone brings up its keyboard (the right one) and keeps the box in view
             with contextlib.suppress(RuntimeError, ConnectionError, asyncio.TimeoutError, _DialogOpen):
                 editing = await self._value(_EDITING_JS) or {}
+                if editing.get("frame"):  # the box is in an iframe in its own process: ask the one with focus
+                    inner: dict = {}
+                    for session in [s for s in self._frames if self._tab_of(s) == self._session]:
+                        with contextlib.suppress(RuntimeError, asyncio.TimeoutError):
+                            inner = (await self._isolated(f"document.hasFocus() ? {_EDITING_JS} : null",
+                                                          session=session)).get("result", {}).get("value") or {}
+                        if inner and not inner.get("frame"):
+                            break
+                    editing = {"type": inner["type"], "top": editing["top"] + inner["top"],
+                               "bottom": editing["top"] + inner["bottom"]} if inner.get("type") else {}
         return {"jpeg": data, "width": width, "height": height, "css_width": meta.get("deviceWidth"),
                 "css_height": meta.get("deviceHeight"),
                 "scroll": [meta.get("scrollOffsetX", 0), meta.get("scrollOffsetY", 0)],

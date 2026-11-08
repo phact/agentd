@@ -793,6 +793,9 @@ async def _tools_site(state):
         state["private"] = state.get("private", 0) + 1
         return page("Private", "signed in")
 
+    async def tracker(request):  # a shopping page with another site's ad pixel on it
+        return page("Shop", f"<p>Cart</p><img src='http://localhost:{request.url.port}/private?uid=42' width=1 height=1>")
+
     async def human(request):
         return page("Human", "<button onclick=\"fetch('/hit?w=human')\" style='width:120px;height:40px'>Press</button>"
                              "<input id=code type=password aria-label=Code>")
@@ -802,7 +805,7 @@ async def _tools_site(state):
                           ("/refs", refs), ("/many", many), ("/geometry", geometry), ("/keys", keys),
                           ("/scroller", scroller), ("/dialogs", dialogs), ("/select", select), ("/files", files),
                           ("/report", report), ("/late", late), ("/gate", gate), ("/private", private),
-                          ("/human", human)):
+                          ("/tracker", tracker), ("/human", human)):
         app.router.add_get(path, handler)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -1180,7 +1183,56 @@ def test_live_gate_holds_for_point_clicks(tmp_path):
             by_point = await b.click_at(x, y)
             assert state.get("private", 0) == 0, "a gated site without a grant is never reached"
             assert by_ref["title"] != "Private" and by_point["title"] != "Private"
-            assert [a.details for a in approvals.items.values() if a.kind == "browser_site"] == [{"site": "localhost"}]
+            asked = [a for a in approvals.items.values() if a.kind == "browser_site"]
+            assert [a.details for a in asked] == [{"site": "localhost"}]
+            assert asked[0].reason == f"the agent opened http://localhost:{port}/private"
+        finally:
+            await b.close()
+            await runner.cleanup()
+    asyncio.run(main())
+
+
+@LIVE
+def test_live_gate_says_what_a_page_loaded_on_its_own(tmp_path):
+    """An ad pixel from a gated site is asked about as just that, and Never and Always
+    cover that URL alone (from any page), not the site."""
+    async def main():
+        state = {}
+        runner, port = await _tools_site(state)
+        approvals = Approvals(allow_file=tmp_path / "allow.toml", hold=0.2)
+        b = br.Browser(workspace=tmp_path, allowed=True, approvals=approvals, gated=["localhost"])
+        pixel = f"http://localhost:{port}/private"
+        try:
+            def asked():
+                return [a for a in approvals.items.values() if a.kind == "browser_site" and a.status == "pending"]
+            await b.open(f"http://127.0.0.1:{port}/tracker")
+            assert state.get("private", 0) == 0
+            assert [(a.details, a.reason) for a in asked()] == [(
+                {"site": "localhost", "url": pixel},
+                f"127.0.0.1 loaded an image from {pixel} on its own (not something the agent opened)")]
+            approvals.decide(asked()[0].id, "never")
+            assert approvals.saved_site_denies() == [pixel] and approvals.saved_sites() == []
+
+            await b.close()
+            await b.open(f"http://127.0.0.1:{port}/tracker")  # a new browser session: still never
+            assert asked() == [] and state.get("private", 0) == 0, "never: blocked without asking"
+            await b.open(f"http://127.0.0.1:{port}/gate")
+            await b.click(_ref(await b.snapshot(), "Private place", "link"))
+            assert [a.details for a in asked()] == [{"site": "localhost"}], "the site itself is still asked about"
+            approvals.decide(asked()[0].id, "deny")
+
+            approvals.unsave_site(pixel)
+            await b.close()
+            await b.open(f"http://127.0.0.1:{port}/tracker")
+            approvals.decide(asked()[0].id, "always")
+            assert approvals.saved_sites() == [pixel]
+            await b.close()
+            await b.open(f"http://127.0.0.1:{port}/tracker")
+            await asyncio.sleep(0.5)
+            assert state.get("private", 0) == 1 and asked() == [], "always: that URL loads, from then on"
+            await b.open(f"http://127.0.0.1:{port}/gate")
+            await b.click(_ref(await b.snapshot(), "Private place", "link"))
+            assert state.get("private", 0) == 1 and [a.details for a in asked()] == [{"site": "localhost"}]
         finally:
             await b.close()
             await runner.cleanup()

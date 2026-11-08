@@ -670,3 +670,23 @@ def test_hand_off_decisions_carry_a_note_and_grant_nothing(tmp_path):
     a.decide(approval.id, "always", note="solved it")
     assert approval.status == "always" and approval.note == "solved it" and approval.public()["note"] == "solved it"
     assert not (tmp_path / "allow.toml").exists(), "a hand-off is never saved as a grant"
+
+
+def test_never_is_for_a_site_and_covers_what_was_asked(tmp_path):
+    """Never saves the URL a page loaded on its own (or the site), only for a site's session,
+    and removing it (revoke, or unsave_site) asks again."""
+    a = Approvals(allow_file=tmp_path / "allow.toml")
+    pixel = a.request("browser_site", "", {"site": "linkedin.com", "url": "https://px.ads.linkedin.com/collect"})
+    a.decide(pixel.id, "never")
+    assert a.saved_site_denies() == ["https://px.ads.linkedin.com/collect"] and a.saved_sites() == []
+    site = a.request("browser_site", "", {"site": "amazon.com"})
+    a.decide(site.id, "always")
+    assert a.saved_sites() == ["amazon.com"]
+    a.revoke(pixel.id)
+    assert a.saved_site_denies() == []
+    a.unsave_site("amazon.com")
+    assert a.saved_sites() == []
+    conn = a.request("connect", "s1", {"host": "example.com", "port": 443})
+    with pytest.raises(ValueError, match="browser_site"):
+        a.decide(conn.id, "never")
+    assert a.items[conn.id].status == "pending"

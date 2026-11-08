@@ -75,8 +75,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 ALLOW_FILE = DEFAULT_HOME / "egress" / "allow.toml"
-DECISIONS = ("once", "session", "always", "deny")
+DECISIONS = ("once", "session", "always", "deny", "never")  # never: a site's sign-in, refused for good
 GRANTED = ("once", "session", "always")
+
+
+def site_entry(details: dict[str, Any]) -> str:
+    """What a browser_site decision covers: the URL something loaded on its own (host and
+    path: a LinkedIn ad pixel, from whichever page), else the whole site."""
+    return details.get("url") or details["site"]
 
 
 @dataclass
@@ -87,7 +93,7 @@ class Approval:
     details: dict[str, Any]
     reason: str = ""
     created: float = field(default_factory=time.time)
-    status: str = "pending"           # pending | once | session | always | deny | expired | revoked
+    status: str = "pending"           # pending | once | session | always | deny | never | expired | revoked
     decided_by: str | None = None
     decided: float | None = None
     expires: float | None = None      # when the grant ends (decided with a ttl)
@@ -154,8 +160,18 @@ class Approvals:
         return self._saved().get("browser_logins", [])
 
     def saved_sites(self) -> list[str]:
-        """Sites whose signed-in session the browser may use without asking ("always")."""
+        """Sites (or URLs, see site_entry) whose signed-in session the browser may use without
+        asking ("always")."""
         return self._saved().get("browser_sites", [])
+
+    def saved_site_denies(self) -> list[str]:
+        """Sites or URLs the browser never reaches with your session, and doesn't ask about ("never")."""
+        return self._saved().get("browser_sites_never", [])
+
+    def unsave_site(self, entry: str) -> None:
+        """Forget an "always" or "never" for a site or URL: it's asked about again."""
+        self._unsave("browser_sites", entry)
+        self._unsave("browser_sites_never", entry)
 
     def saved_serves(self) -> list[str]:
         """Sandbox ports the host may reach without asking ("always"), as ``name:port``."""
@@ -306,7 +322,9 @@ class Approvals:
             raise KeyError(approval_id)
         if approval.status != "pending":
             return approval
-        if decision != "deny" and approval.details.get("unlock"):
+        if decision == "never" and approval.kind != "browser_site":
+            raise ValueError("never is for a site's signed-in session (browser_site) only")
+        if decision not in ("deny", "never") and approval.details.get("unlock"):
             if password is None:
                 raise ValueError(f"approving this unlocks {', '.join(approval.details['unlock'])} in fnox: "
                                  "it needs the master password")
@@ -318,7 +336,9 @@ class Approvals:
             approval.note = str(note)[:2000]
         if ttl is not None:
             approval.expires = approval.decided + ttl
-        if decision in ("session", "always"):
+        if decision == "never":
+            self._save("browser_sites_never", site_entry(approval.details))
+        elif decision in ("session", "always"):
             self._grant(approval, persist=decision == "always")
         elif decision == "once" and not self._holding.get(approval_id):
             # Nothing is held for it (asked ahead with request_access, or the hold ran
@@ -339,7 +359,7 @@ class Approvals:
             return
         if approval.kind == "browser_site":
             if persist:
-                self._save("browser_sites", d["site"])
+                self._save("browser_sites", site_entry(d))
             return
         if approval.kind == "browser_human":  # a hand-off: the decision says how it went, nothing is granted
             return
@@ -370,12 +390,14 @@ class Approvals:
         approval = self.items.get(approval_id)
         if approval is None:
             raise KeyError(approval_id)
-        if approval.status not in GRANTED:
+        if approval.status not in GRANTED and not (approval.kind == "browser_site" and approval.status == "never"):
             raise ValueError(f"approval {approval_id} is {approval.status}, not granted")
         was, d = approval.status, approval.details
         approval.status, approval.decided_by, approval.decided = "revoked", by, time.time()
         for _, policy in self._sessions.values():
             policy.drop(approval_id)
+        if approval.kind == "browser_site" and was in ("always", "never"):
+            self.unsave_site(site_entry(d))
         if was == "always":
             if approval.kind == "connect":
                 self._unsave("allow", f"{d.get('host') or d.get('ip')}:{d['port']}")
