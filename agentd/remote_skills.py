@@ -83,7 +83,7 @@ async def fleet_read(box: str, session: str, query: str = "", limit: int = 40) -
 
 
 async def fleet_start(box: str, prompt: str, workspace: str = "", harness: str = "", background: bool = False,
-                      legacy_session: str = "") -> dict:
+                      legacy_session: str = "", fork: bool = False) -> dict:
     """Start a new sandboxed agent session on a box with a first prompt.
 
     box: box name (must be drivable)
@@ -92,11 +92,13 @@ async def fleet_start(box: str, prompt: str, workspace: str = "", harness: str =
     harness: claude-code or codex (default: the box's default)
     background: return at once with a response id instead of waiting for the reply
     legacy_session: continue this raw Claude Code session (an id from fleet_sessions legacy=true) in a sandbox
-        on its own project directory instead; workspace and harness don't apply. Not while it's open in a terminal.
+        on its own project directory instead; workspace and harness don't apply
+    fork: with legacy_session, continue a copy and leave the original as it is (needed while it's live,
+        i.e. open in a terminal)
     """
     b = _drivable(box)
     if legacy_session:
-        adopted = await b.adopt(legacy_session)
+        adopted = await b.adopt(legacy_session, fork=fork)
         return _summary(await b.send(adopted["id"], prompt, background=background))
     r = await b.start(prompt, workspace=workspace or None, harness=harness or None, background=background)
     return _summary(r)

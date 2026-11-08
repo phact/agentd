@@ -37,6 +37,7 @@ class Session:
     last_response_id: str | None = None   # turns continue from here
     native_session_id: str | None = None  # the harness's own session id
     adopted_from: str | None = None       # the raw Claude Code session it continues, if adopted
+    forked_from: str | None = None        # ...a copy of which, left as it was, if it was forked
     closed: bool = False
 
     def public(self) -> dict[str, Any]:

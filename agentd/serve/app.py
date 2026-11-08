@@ -517,8 +517,9 @@ class Server:
     async def h_legacy_adopt(self, request: web.Request) -> web.Response:
         """Make a raw Claude Code session an agentd session: its turns resume it (same id) in a
         sandbox on its project directory, and its transcript syncs back, so ``claude --resume``
-        on the host still continues it."""
-        from agentd.harness import transcripts
+        on the host still continues it. With ``fork``, a copy of it is adopted instead
+        (agentd.harness.fork) and the original is left as it is."""
+        from agentd.harness import fork, transcripts
 
         who = request["who"]
         if who != LOCAL and who not in self.config.drivers:
@@ -530,11 +531,11 @@ class Server:
         if path is None:
             raise HTTPError(404, f"no legacy Claude Code session {native_id}", "not_found_error")
         live = await asyncio.to_thread(legacy.live_sessions, legacy.sessions_dir(self.config.claude_projects))
-        if native_id in live:
+        if native_id in live and not body.get("fork"):
             proc = live[native_id]
             raise HTTPError(409, f"Claude Code session {native_id} is open in a running claude "
                                  f"({proc.get('name') or 'pid'} {proc['pid']}); exit it first, so two processes "
-                                 "don't write one history", "conflict_error")
+                                 "don't write one history, or pass fork=true to continue a copy", "conflict_error")
         info = await asyncio.to_thread(legacy.summary, path)
         if not info["cwd"]:
             raise HTTPError(400, f"session {native_id} doesn't say which directory it ran in")
@@ -549,9 +550,13 @@ class Server:
             # e.g. it ran in a symlinked path: resuming files under the resolved one wouldn't find it
             raise HTTPError(409, f"session {native_id} is filed under {path.parent.name}, not under its "
                                  f"directory's {transcripts.claude_project_dirname(workspace)}", "conflict_error")
+        forked_from = None
+        if body.get("fork"):
+            turns = await asyncio.to_thread(fork.claude_turns, path)
+            forked_from, native_id = native_id, await asyncio.to_thread(fork.fork_claude, path, [True] * len(turns))
         session = Session(id=sid, owner=who, harness="claude-code", workspace=str(workspace),
                           model=body.get("model"), image=body.get("image"), title=info["title"],
-                          native_session_id=native_id, adopted_from=native_id)
+                          native_session_id=native_id, adopted_from=native_id, forked_from=forked_from)
         self.store.add(session)
         return web.json_response(self._session_view(session))
 

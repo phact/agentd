@@ -391,8 +391,17 @@ def test_legacy_adopt_resumes_the_session_in_a_sandbox(env):
         _write_session(path, f"work on {sid}")
         path.write_text(path.read_text().replace('"/w"', json.dumps(str(cwd))))
 
-    for sid in ("done-1", "open-1", "stale-1", "reused-1"):
+    for sid in ("done-1", "stale-1", "reused-1"):
         legacy_session(sid, proj)
+    # open-1 is a real chain of entries, so it can be forked.
+    open_path = projects / claude_project_dirname(proj) / "open-1.jsonl"
+    open_path.parent.mkdir(parents=True, exist_ok=True)
+    open_lines = [{"type": "user", "uuid": "u1", "parentUuid": None, "sessionId": "open-1", "cwd": str(proj),
+                   "message": {"role": "user", "content": "work on open-1"}},
+                  {"type": "assistant", "uuid": "a1", "parentUuid": "u1", "sessionId": "open-1", "cwd": str(proj),
+                   "message": {"role": "assistant", "content": [{"type": "text", "text": "on it"}]}}]
+    open_path.write_text("".join(json.dumps(x) + "\n" for x in open_lines))
+    open_before = open_path.read_text()
     legacy_session("away-1", root / "elsewhere")
     _register(registry, "open-1", os.getpid(), _own_proc_start())
     gone = subprocess.Popen(["true"])
@@ -439,7 +448,20 @@ def test_legacy_adopt_resumes_the_session_in_a_sandbox(env):
 
         status, s2 = await local.call("POST", "/v1/legacy/claude-code/stale-1/adopt")
         assert status == 200, "a registry entry whose process is gone doesn't hold the session"
-        return s2
+
+        # An open session can't be adopted, but a copy of it can: the terminal keeps the original.
+        status, s3 = await local.call("POST", "/v1/legacy/claude-code/open-1/adopt", json={"fork": True})
+        assert status == 200 and s3["forked_from"] == "open-1"
+        copy = s3["native_session_id"]
+        assert copy not in ("open-1", None) and s3["adopted_from"] == copy
+        assert open_path.read_text() == open_before, "the original is left as it was"
+        forked = [json.loads(x) for x in (open_path.parent / f"{copy}.jsonl").read_text().splitlines()]
+        assert [e["sessionId"] for e in forked] == [copy, copy] and forked[0]["message"]["content"] == "work on open-1"
+        _, listing = await local.call("GET", "/v1/legacy/claude-code")
+        ids = {x["id"] for x in listing["data"]}
+        assert "open-1" in ids and copy not in ids, "the original stays legacy; the copy is agentd's"
+        await local.call("POST", "/v1/responses", json={"input": "go on", "session_id": s3["id"]})
+        assert harness.calls[-1]["kwargs"] == {"session_id": copy}
 
     run(make, scenario)
 
