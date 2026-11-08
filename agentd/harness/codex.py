@@ -1,8 +1,13 @@
 """OpenAI Codex CLI as a harness, running entirely inside the sandbox session.
 
-Each turn is one ``codex exec --json`` run (``codex exec resume <id>`` to
-continue a thread) inside the microVM, so Codex and every command it runs
-live there. Codex's own sandboxing is turned
+By default a conversation keeps one ``codex app-server`` (:mod:`agentd.harness.
+codex_live`, on :mod:`agentd.harness.live`, like Claude Code's): a turn is a
+message to it, a new question while a turn runs is folded into it, ``interrupt``
+stops the turn and keeps the session, and a session idle for ``idle_minutes`` is
+closed (the next turn resumes the thread). With ``persistent=False`` each turn is
+one ``codex exec --json`` run (``codex exec resume <id>`` to continue a thread),
+ended when the turn is. Either way Codex and every command it runs live in the
+microVM. Codex's own sandboxing is turned
 off (``--dangerously-bypass-approvals-and-sandbox``): the VM is the boundary.
 
 Credentials never enter the sandbox. Codex's model calls go to the
@@ -26,15 +31,18 @@ holds Codex config overrides passed as ``-c key=value`` on every turn, e.g.
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 from contextlib import aclosing
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
+from agentd.harness.codex_live import CodexAppServer
 from agentd.harness.events import HarnessEvent
+from agentd.harness.live import LiveHarness, LiveTurn
 from agentd.sandbox.executor import SandboxExecutor
 from agentd.sandbox.session import OPENAI_ENDPOINT, SandboxSession
 from agentd.model_proxy import CodexChatGPTCredentials, ModelUpstream
@@ -80,13 +88,20 @@ UPSTREAM_PROVIDER = "agentd_upstream"
 
 
 @dataclass
-class CodexHarness:
+class CodexHarness(LiveHarness):
     executor: SandboxExecutor
-    extra_args: list[str] = field(default_factory=list)  # extra `codex exec` flags
+    extra_args: list[str] = field(default_factory=list)  # extra `codex exec` flags (one-shot mode)
     upstream: ModelUpstream | None = None  # an OpenAI-compatible server instead of OpenAI
     model: str | None = None  # default model (a call's model= wins)
     config: dict[str, Any] = field(default_factory=dict)  # Codex config overrides
+    persistent: bool = True  # one app-server per conversation (False: a `codex exec` per turn)
+    idle_minutes: float = 10.0
+    # Unprompted turns (Codex starting one on its own), as for ClaudeCodeHarness.
+    on_unprompted: Callable[[LiveTurn], Any] | None = None
     name = "codex"
+    _live: dict[str, CodexAppServer] = field(default_factory=dict, init=False, repr=False)
+    _unprompted: asyncio.Queue | None = field(default=None, init=False, repr=False)
+    _caller_loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
 
     async def provider_args(self, session: SandboxSession) -> list[str]:
         if self.upstream is None:
@@ -157,6 +172,11 @@ class CodexHarness:
         append_system_prompt: str | None = None,
     ) -> AsyncIterator[HarnessEvent]:
         session = await self.prepare(cwd)
+        if self.persistent:
+            async for event in self._run_live(session, prompt, model=model or self.model, resume=resume,
+                                              append_system_prompt=append_system_prompt):
+                yield event
+            return
         args = ["exec", "--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
                 "-C", str(session.workspace), *await self.provider_args(session),
                 *config_args(self.config), *self.extra_args]
@@ -204,6 +224,27 @@ class CodexHarness:
                     done = True
                     yield HarnessEvent("result", text=err.get("message", json.dumps(err)), session_id=thread_id,
                                        is_error=True)
+
+
+    async def _process(self, session, *, model, resume, append_system_prompt) -> CodexAppServer:
+        """The conversation's app-server (``resume``'s thread), else a new one. (Its argv needs
+        the upstream's sandbox endpoint, so it's built here rather than in _new_session.)"""
+        proc = self._live.get(resume) if resume else None
+        if proc is not None and proc.alive:
+            if model:
+                await proc.set_model(model)  # each turn names its model
+            return proc
+        argv = ["codex", "app-server", *await self.provider_args(session), *config_args(self.config)]
+        thread = {"cwd": str(session.workspace)}
+        if append_system_prompt:
+            thread["developerInstructions"] = append_system_prompt
+        proc = CodexAppServer(self.executor, argv, cwd=str(session.workspace), env={}, model=model,
+                              thread=thread, **self._callbacks())
+        if resume:
+            proc.session_id = resume
+            self._live[resume] = proc
+        await proc.start()
+        return proc
 
 
 def _item_events(item: dict[str, Any]) -> list[HarnessEvent]:

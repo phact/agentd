@@ -27,6 +27,7 @@ from typing import Any, AsyncIterator, Callable
 from agentd.harness import claude_cli
 from agentd.harness.claude_live import ClaudeProcess, LiveTurn
 from agentd.harness.events import HarnessEvent
+from agentd.harness.live import LiveHarness
 from agentd.sandbox.executor import SandboxExecutor
 from agentd.sandbox.session import SandboxSession
 
@@ -34,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
-class ClaudeCodeHarness:
+class ClaudeCodeHarness(LiveHarness):
     executor: SandboxExecutor
     extra_args: list[str] = field(default_factory=list)  # extra `claude` flags
     persistent: bool = True
@@ -47,12 +48,6 @@ class ClaudeCodeHarness:
     _live: dict[str, ClaudeProcess] = field(default_factory=dict, init=False, repr=False)
     _unprompted: asyncio.Queue | None = field(default=None, init=False, repr=False)
     _caller_loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
-
-    @property
-    def unprompted(self) -> asyncio.Queue:
-        if self._unprompted is None:
-            self._unprompted = asyncio.Queue()
-        return self._unprompted
 
     async def prepare(self, cwd) -> SandboxSession:
         session = await self.executor.ensure_session(cwd)
@@ -93,62 +88,11 @@ class ClaudeCodeHarness:
                     yield event
             return
 
-        self._caller_loop = asyncio.get_running_loop()
-        proc = await self._process(session, model=model, resume=resume, append_system_prompt=append_system_prompt)
-        turn = await proc.send(prompt)
-        async for event in turn.events():
+        async for event in self._run_live(session, prompt, model=model, resume=resume,
+                                          append_system_prompt=append_system_prompt):
             yield event
 
-    async def _process(self, session, *, model, resume, append_system_prompt) -> ClaudeProcess:
-        """The conversation's live process (``resume``'s), else a new one."""
-        proc = self._live.get(resume) if resume else None
-        if proc is not None and proc.alive:
-            if model and model != proc.model and not await proc.set_model(model):
-                await proc.close()
-            else:
-                return proc
+    def _new_session(self, session, *, model, resume, append_system_prompt) -> ClaudeProcess:
         argv = self._argv(model=model, resume=resume, append_system_prompt=append_system_prompt, live=True)
-        proc = ClaudeProcess(
-            self.executor, argv, cwd=str(session.workspace), env=claude_cli.sandbox_env(), model=model,
-            idle=self.idle_minutes * 60, on_unprompted=self._deliver, on_session=self._register,
-            on_exit=self._forget)
-        if resume:
-            proc.session_id = resume
-            self._live[resume] = proc
-        await proc.start()
-        return proc
-
-    def _register(self, proc: ClaudeProcess) -> None:
-        self._live[proc.session_id] = proc
-
-    def _forget(self, proc: ClaudeProcess) -> None:
-        for sid in [sid for sid, p in self._live.items() if p is proc]:
-            del self._live[sid]
-
-    def _deliver(self, turn: LiveTurn) -> None:
-        """(On the executor's loop.) Hand an unprompted turn to the caller's loop."""
-        def deliver():
-            if self.on_unprompted is not None:
-                result = self.on_unprompted(turn)
-                if asyncio.iscoroutine(result):
-                    asyncio.ensure_future(result)
-            else:
-                self.unprompted.put_nowait(turn)
-
-        loop = self._caller_loop
-        if loop is not None and loop.is_running():
-            loop.call_soon_threadsafe(deliver)
-        else:
-            deliver()
-        asyncio.ensure_future(self._sync_after(turn))
-
-    async def _sync_after(self, turn: LiveTurn) -> None:
-        """Keep the host's transcript copy current after an unprompted turn."""
-        await turn._done.wait()
-        session = self.executor.session
-        if session is not None:
-            await asyncio.to_thread(session.sync_transcripts_out, self.name)
-
-    async def close(self) -> None:
-        """End every live process (their background tasks too)."""
-        await asyncio.gather(*(p.close() for p in set(self._live.values())), return_exceptions=True)
+        return ClaudeProcess(self.executor, argv, cwd=str(session.workspace), env=claude_cli.sandbox_env(),
+                             model=model, **self._callbacks())

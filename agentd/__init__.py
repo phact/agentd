@@ -3,6 +3,8 @@ from agentd.patch import patch_openai_with_mcp
 from agentd.ptc import patch_openai_with_ptc, display_events, display_events_async, TextDelta, CodeExecution, TurnEnd
 from agentd.tool_decorator import tool
 from agentd.model_proxy import ModelUpstream
+from agentd.harness.chat import interrupt  # stop a patched client's running turn (its live sessions go on)
+from agentd.harness.fork import conversation_turns, fork_conversation  # a conversation without some turns
 from agentd.availability import available, available_async, HarnessStatus, ModelInfo
 from agentd.sandbox.executor import (
     SandboxExecutor,
@@ -19,6 +21,9 @@ __all__ = [
     'ModelInfo',
     'patch_openai_with_mcp',
     'patch_openai_with_ptc',
+    'interrupt',
+    'conversation_turns',
+    'fork_conversation',
     'display_events',
     'display_events_async',
     'TextDelta',

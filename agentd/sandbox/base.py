@@ -24,6 +24,7 @@ state by cwd (e.g. Claude Code's transcripts), line up on both sides.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import shutil
@@ -290,9 +291,15 @@ class Sandbox:
             "env": env or {}, "timeout": timeout, "reset": reset,
             "user": None if user == "root" else user,
         })
-        await stream.write_eof()
-        output = await stream.read_all()
-        meta = await stream.wait_closed() or {}
+        try:
+            await stream.write_eof()
+            output = await stream.read_all()
+            meta = await stream.wait_closed() or {}
+        except asyncio.CancelledError:
+            # Nobody waits for it now (a turn interrupted): sandboxd kills the command.
+            with contextlib.suppress(Exception):
+                await stream.close({"signal": "cancel"})
+            raise
         if "exit" not in meta:
             raise RuntimeError(f"shell failed: {meta.get('error', meta)}")
         return output, int(meta["exit"]), meta

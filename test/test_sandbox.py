@@ -12,6 +12,7 @@ A backend that is not set up is skipped. Workspaces live under
 ~/.agentd/tmp because Docker Desktop / Colima only share $HOME with their VM.
 """
 import asyncio
+import contextlib
 import os
 import subprocess
 import sys
@@ -519,6 +520,25 @@ class TestShellSession:
 
         with workdir() as ws, make_executor() as ex:
             assert asyncio.run(go(ex, Path(ws))) == ("10", 0)
+
+    def test_a_cancelled_call_kills_its_command(self, make_executor):
+        """An interrupted turn stops waiting for its command: sandboxd kills it (a fresh shell next)."""
+        async def go(ex, ws):
+            await ex.execute_bash_async("export KEEP=1", ws)
+            call = asyncio.ensure_future(ex.execute_bash_async("sleep 30; touch should-not-exist", ws))
+            await asyncio.sleep(2)
+            call.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await call
+            t0 = time.monotonic()
+            after = await ex.execute_bash_async("echo ${KEEP:-fresh}", ws)
+            return after, time.monotonic() - t0
+
+        with workdir() as ws, make_executor() as ex:
+            after, secs = asyncio.run(go(ex, Path(ws)))
+            assert after == ("fresh", 0) and secs < 10, "the next call doesn't wait out the sleep"
+            time.sleep(1)
+            assert not (Path(ws) / "should-not-exist").exists()
 
 
 class TestServe:

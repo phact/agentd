@@ -169,13 +169,22 @@ class ShellSession:
             )
             await self.proc.stdin.drain()
 
+            # The host may stop waiting (a turn interrupted): kill the command then, as on a timeout.
+            done = asyncio.ensure_future(self._stream_until(stream, marker))
+            gone = asyncio.ensure_future(stream.wait_closed())
             try:
-                code = await asyncio.wait_for(self._stream_until(stream, marker), timeout)
-            except asyncio.TimeoutError:
+                finished, _ = await asyncio.wait({done, gone}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                gone.cancel()
+            if done not in finished:
+                done.cancel()
                 self._kill()
                 _unlink(script)
+                if gone in finished:
+                    return {"exit": 130, "restarted": True, "abandoned": True}
                 await stream.write(f"\n[timed out after {timeout}s; shell session restarted, state lost]".encode())
                 return {"exit": 124, "restarted": True}
+            code = done.result()
             if code is None:  # the command ended the shell (e.g. `exit 3`)
                 rc = await self.proc.wait()
                 self.proc = None

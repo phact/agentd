@@ -21,7 +21,7 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import AsyncIterator, Protocol, runtime_checkable
 
 from openai.resources.chat.completions import Completions, AsyncCompletions
 from openai.resources.responses import Responses, AsyncResponses
@@ -2348,6 +2348,87 @@ async def _handle_ptc_responses_call(
     return finish(response, content)
 
 
+_FOLD = object()  # (from the loop) the questions waiting were taken in: the rest answers the latest
+_END = object()
+
+
+def _as_messages(input_data) -> list[dict]:
+    """A Responses call's own input, as messages to add to a running conversation."""
+    if isinstance(input_data, str):
+        return [{"role": "user", "content": input_data}]
+    return [dict(m) if isinstance(m, dict) else m for m in input_data or []]
+
+
+class _PtcRun:
+    """A conversation's streaming PTC loop, in a task of its own, so that it behaves like
+    the live harnesses' sessions (agentd.harness.live): a question sent (with the same
+    ``previous_response_id``) while it runs is taken in before its next model call, and
+    the rest of the run answers it; a caller that stops reading doesn't stop it;
+    :meth:`interrupt` does (a fence running then is killed in the sandbox)."""
+
+    def __init__(self):
+        self.inbox: list[dict] = []
+        self.task: asyncio.Task | None = None
+        self.ending = False                       # the loop has given its last answer
+        self._out: asyncio.Queue | None = None    # the caller the events go to now
+        self._waiting: list[asyncio.Queue] = []   # callers whose questions wait in the inbox
+
+    @property
+    def joinable(self) -> bool:
+        return self.task is not None and not self.task.done() and not self.ending
+
+    def start(self, events, forget) -> AsyncIterator:
+        self._out = asyncio.Queue()
+        reader = self._read(self._out)
+
+        async def pump():
+            try:
+                async for event in events:
+                    if event is _FOLD:
+                        *done, latest = [self._out, *self._waiting]
+                        for q in done:
+                            q.put_nowait(_END)
+                        self._out, self._waiting = latest, []
+                    else:
+                        self._out.put_nowait(event)
+            except asyncio.CancelledError:
+                pass  # interrupted
+            except Exception as e:  # noqa: BLE001
+                self._out.put_nowait(e)
+            finally:
+                forget()
+                for q in [self._out, *self._waiting]:
+                    q.put_nowait(_END)
+        self.task = asyncio.ensure_future(pump())
+        return reader
+
+    def join(self, input_data) -> AsyncIterator:
+        q: asyncio.Queue = asyncio.Queue()
+        self.inbox.extend(_as_messages(input_data))
+        self._waiting.append(q)
+        return self._read(q)
+
+    def take(self) -> list[dict]:
+        messages, self.inbox = self.inbox, []
+        return messages
+
+    def interrupt(self) -> bool:
+        if self.task is None or self.task.done():
+            return False
+        self.task.cancel()
+        return True
+
+    @staticmethod
+    async def _read(q: asyncio.Queue):
+        while True:
+            event = await q.get()
+            if event is _END:
+                return
+            if isinstance(event, BaseException):
+                raise event
+            yield event
+
+
 async def _handle_ptc_responses_streaming(
     self,
     args,
@@ -2364,10 +2445,16 @@ async def _handle_ptc_responses_streaming(
     bridge_cache: dict | None = None,
     skills_dir_override: Path | None = None
 ):
-    """Handle streaming PTC call for Responses API."""
+    """Handle streaming PTC call for Responses API. (Async: a call continuing a conversation
+    whose loop is still running joins it: _PtcRun.)"""
     # Detect provider
     _, provider, api_key, _ = llm_utils.get_llm_provider(model)
     client_obj = getattr(self, "_client", None)
+    runs = client_obj.__dict__.setdefault("_ptc_runs", {}) if async_mode and client_obj is not None else None
+    key = kwargs.get("previous_response_id")
+    if runs is not None and key and (running := runs.get(key)) is not None and running.joinable:
+        return running.join(input_data)
+    run = _PtcRun() if runs is not None else None
     input_data, kwargs, conversation = _ptc_conversation(client_obj, input_data, kwargs)
 
     # Check if executor needs Unix socket for MCP bridge
@@ -2416,6 +2503,9 @@ async def _handle_ptc_responses_streaming(
                 loop_count += 1
                 buffer = ""
                 executed_fences = []
+                if run is not None and run.inbox:  # questions sent meanwhile: the rest answers them
+                    current_input.extend(run.take())
+                    yield _FOLD
 
                 # Get stream
                 if provider == 'openai':
@@ -2474,16 +2564,11 @@ async def _handle_ptc_responses_streaming(
                                 if clog: clog.tool_call("code_fence", fence_name, fence.content)
                                 t0 = time.time()
                                 if fence.action == 'execute':
+                                    # Async: never blocks the loop, and an interrupt kills the fence.
                                     if fence.fence_type == 'bash':
-                                        if mcp_servers:
-                                            output, code = await executor.execute_bash_async(fence.content, cwd)
-                                        else:
-                                            output, code = executor.execute_bash(fence.content, cwd)
+                                        output, code = await executor.execute_bash_async(fence.content, cwd)
                                     else:
-                                        if mcp_servers:
-                                            output, code = await executor.execute_python_async(fence.content, cwd, pythonpath=skills_dir)
-                                        else:
-                                            output, code = executor.execute_python(fence.content, cwd, pythonpath=skills_dir)
+                                        output, code = await executor.execute_python_async(fence.content, cwd, pythonpath=skills_dir)
                                     status = "completed" if code == 0 else "failed"
                                 else:
                                     output = executor.create_file(fence.fence_type, fence.content, skills_dir)
@@ -2553,8 +2638,14 @@ async def _handle_ptc_responses_streaming(
                                 executed_fences.append((fence, output))
                                 buffer = remove_fence_from_buffer(buffer, fence)
 
-                # If no fences executed, we're done
+                # If no fences executed, we're done (unless a question came meanwhile)
                 if not executed_fences:
+                    if run is not None and run.inbox:
+                        if buffer.strip():
+                            current_input.append({"role": "assistant", "content": buffer})
+                        continue
+                    if run is not None:
+                        run.ending = True
                     if clog:
                         clog.message("assistant", buffer)
                         clog.end(loop_count)
@@ -2576,11 +2667,12 @@ async def _handle_ptc_responses_streaming(
             if clog: clog.end(loop_count)
             # Exit stack closes here, properly cleaning up MCP servers
 
-    if async_mode:
-        return stream_with_execution()
-    else:
-        # For sync streaming, we need a different approach - run entire generator in event loop
-        return stream_with_execution()
+    if run is not None:
+        if key:
+            runs[key] = run
+        return run.start(stream_with_execution(),
+                         forget=lambda: runs.pop(key, None) if key and runs.get(key) is run else None)
+    return stream_with_execution()
 
 
 # =============================================================================
@@ -2653,6 +2745,7 @@ def patch_openai_with_ptc(
     client._harness_options = dict(harness_options or {})
     client._on_unprompted = on_unprompted
     client._agentd_executor = executor  # for agentd.available(client)
+    client._agentd_cwd = cwd_path  # where its harness sessions are filed (agentd.fork_conversation)
     for name in client._harness_options:
         if name not in ("claude-code", "codex", "opencode", "omp"):
             raise ValueError(f"harness_options: unknown harness {name!r}")

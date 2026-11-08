@@ -1,7 +1,12 @@
 """omp (oh-my-pi) as a harness, running entirely inside the sandbox session.
 
-Each turn is one ``omp -p --mode json`` run (``--resume <id>`` to continue),
-prompt on stdin, inside the sandbox. Its model calls go to a provider agentd
+By default a conversation keeps one ``omp --mode rpc`` (:mod:`agentd.harness.
+omp_live`, on :mod:`agentd.harness.live`, like Claude Code's): a turn is a
+message to it, a new question while a turn runs steers it, ``interrupt`` aborts
+the run and keeps the session, and a session idle for ``idle_minutes`` is closed
+(the next turn resumes it). With ``persistent=False`` each turn is one
+``omp -p --mode json`` run (``--resume <id>`` to continue), prompt on stdin,
+inside the sandbox. Its model calls go to a provider agentd
 writes into ``~/.omp/agent/models.yml`` (see :mod:`agentd.harness.routes`),
 always through a host proxy that holds the real credential. Tool approval is
 ``yolo``: the sandbox is the boundary.
@@ -13,14 +18,16 @@ model's limits, which omp can't look up for a custom provider).
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from contextlib import aclosing
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
 from agentd.harness import routes
 from agentd.harness.events import HarnessEvent
+from agentd.harness.live import LiveHarness, LiveTurn
 from agentd.model_proxy import ModelUpstream
 from agentd.sandbox.executor import SandboxExecutor
 from agentd.sandbox.session import SandboxSession
@@ -30,7 +37,7 @@ PROVIDER = "agentd"
 
 
 @dataclass
-class OmpHarness:
+class OmpHarness(LiveHarness):
     executor: SandboxExecutor
     extra_args: list[str] = field(default_factory=list)  # extra `omp` flags
     upstream: ModelUpstream | None = None
@@ -38,7 +45,14 @@ class OmpHarness:
     config: dict[str, Any] = field(default_factory=dict)
     context_window: int = 128_000
     max_tokens: int = 16_384
+    persistent: bool = True  # one `omp --mode rpc` per conversation (False: an `omp -p` per turn)
+    idle_minutes: float = 10.0
+    # Unprompted turns (a background job's output waking the session), as for ClaudeCodeHarness.
+    on_unprompted: Callable[[LiveTurn], Any] | None = None
     name = "omp"
+    _live: dict = field(default_factory=dict, init=False, repr=False)
+    _unprompted: asyncio.Queue | None = field(default=None, init=False, repr=False)
+    _caller_loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
 
     async def prepare(self, cwd) -> SandboxSession:
         return await self.executor.ensure_session(cwd)
@@ -62,8 +76,9 @@ class OmpHarness:
         }}}, indent=2)
 
     def argv(self, route: routes.ModelRoute, *, resume: str | None, append_system_prompt: str | None,
-             config_path: str | None) -> list[str]:
-        argv = ["omp", "-p", "--mode", "json", "--model", f"{PROVIDER}/{route.model}",
+             config_path: str | None, live: bool = False) -> list[str]:
+        mode = ["--mode", "rpc"] if live else ["-p", "--mode", "json"]
+        argv = ["omp", *mode, "--model", f"{PROVIDER}/{route.model}",
                 "--approval-mode", "yolo", "--no-title", "--no-lsp"]
         if resume:
             argv += ["--resume", resume]
@@ -76,13 +91,12 @@ class OmpHarness:
     async def run(self, prompt: str, *, cwd, model: str | None = None, resume: str | None = None,
                   append_system_prompt: str | None = None) -> AsyncIterator[HarnessEvent]:
         session = await self.prepare(cwd)
-        route = await routes.resolve(self.executor, session, model or self.model, self.upstream, "omp")
-        await self._write(session, "/home/agent/.omp/agent/models.yml", self.models_file(route))
-        config_path = None
-        if self.config:
-            text = json.dumps(self.config, indent=2)
-            config_path = f"/home/agent/.omp/agent/agentd-{hashlib.sha256(text.encode()).hexdigest()[:12]}.yml"
-            await self._write(session, config_path, text)
+        if self.persistent:
+            async for event in self._run_live(session, prompt, model=model or self.model, resume=resume,
+                                              append_system_prompt=append_system_prompt):
+                yield event
+            return
+        route, config_path = await self._setup(session, model or self.model)
         argv = self.argv(route, resume=resume, append_system_prompt=append_system_prompt, config_path=config_path)
         lines = self.executor.stream_exec(argv, cwd=str(session.workspace), stdin=prompt.encode())
         parser = OmpEvents(resume)
@@ -94,6 +108,39 @@ class OmpHarness:
                     break
                 for event in parser.feed(value):
                     yield event
+
+
+    async def _setup(self, session: SandboxSession, model: str | None) -> tuple[routes.ModelRoute, str | None]:
+        """The model's route, written into omp's models.yml, and the settings overlay's path."""
+        route = await routes.resolve(self.executor, session, model, self.upstream, "omp")
+        await self._write(session, "/home/agent/.omp/agent/models.yml", self.models_file(route))
+        config_path = None
+        if self.config:
+            text = json.dumps(self.config, indent=2)
+            config_path = f"/home/agent/.omp/agent/agentd-{hashlib.sha256(text.encode()).hexdigest()[:12]}.yml"
+            await self._write(session, config_path, text)
+        return route, config_path
+
+    async def _process(self, session, *, model, resume, append_system_prompt):
+        """The conversation's ``omp --mode rpc`` (``resume``'s), else a new one; another model
+        means a new one (it reads its model from models.yml at start)."""
+        from agentd.harness.omp_live import OmpRpcSession
+
+        proc = self._live.get(resume) if resume else None
+        if proc is not None and proc.alive:
+            if not model or model == proc.model:
+                return proc
+            await proc.close()
+        route, config_path = await self._setup(session, model)
+        argv = self.argv(route, resume=resume, append_system_prompt=append_system_prompt, config_path=config_path,
+                         live=True)
+        proc = OmpRpcSession(self.executor, argv, cwd=str(session.workspace), env={}, model=model,
+                             **self._callbacks())
+        if resume:
+            proc.session_id = resume
+            self._live[resume] = proc
+        await proc.start()
+        return proc
 
 
 class OmpEvents:

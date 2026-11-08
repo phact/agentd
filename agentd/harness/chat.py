@@ -214,7 +214,7 @@ async def run_turn(
     events = harness.run(
         prompt, cwd=cwd, model=_harness_model(harness_name, model), resume=resume, append_system_prompt=append
     )
-    async with aclosing(events):  # abandoning this turn stops the harness in the sandbox
+    async with aclosing(events):  # abandoning it ends a one-shot run; a live session's turn runs on (interrupt stops it)
         async for event in events:
             if event.kind == "text":
                 streamed.append(event.text)
@@ -281,6 +281,22 @@ def _state(client_obj: Any, executor: Any, harness_name: str):
             harness.on_unprompted = _unprompted_to(client_obj, harness_name, callback)
         client_obj._harness_objs[harness_name] = harness
     return client_obj._harness_objs[harness_name], client_obj._harness_conversations
+
+
+async def interrupt(client_obj: Any, session_id: str | None = None) -> bool:
+    """Stop the running turn of a patched client's live sessions (``session_id``'s, else
+    every one it holds): the sessions, and their background work, go on, and take the next
+    message. True if a turn was stopped. (For a harness without a live session, cancelling
+    the call is the stop.)"""
+    import asyncio
+
+    harnesses = (getattr(client_obj, "_harness_objs", None) or {}).values()
+    stopped = await asyncio.gather(*(h.interrupt(session_id) for h in harnesses if hasattr(h, "interrupt")),
+                                   return_exceptions=True)
+    # PTC's streaming loops (agentd.ptc._PtcRun), by the response they continue.
+    runs = getattr(client_obj, "__dict__", {}).get("_ptc_runs") or {}
+    ptc = [run.interrupt() for key, run in list(runs.items()) if session_id in (None, key)]
+    return any(s is True for s in [*stopped, *ptc])
 
 
 def _unprompted_to(client_obj: Any, harness_name: str, callback):

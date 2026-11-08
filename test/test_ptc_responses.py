@@ -143,3 +143,86 @@ def test_streaming_records_under_every_round():
     model2 = FakeModel("hi")
     ptc_stream(client, model2, "what did it say?", previous_response_id="resp_2")
     assert [m["content"] for m in model2.calls[0]["input"]][-2:] == ["It said hi.", "what did it say?"]
+
+
+class SlowExecutor:
+    """Async fences that take a while; notes whether one was cancelled."""
+
+    def __init__(self, secs):
+        self.secs, self.cancelled = secs, False
+
+    async def execute_bash_async(self, code, cwd):
+        try:
+            await asyncio.sleep(self.secs)
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        return f"ran: {code.strip()}", 0
+
+
+class AsyncModel(FakeModel):
+    async def astream(self, _self, *args, model, input, **kwargs):
+        gen = self.stream(_self, *args, model=model, input=input, **kwargs)
+
+        async def events():
+            for event in gen:
+                yield event
+        return events()
+
+
+def _start(client, model, executor, input_data, **kwargs):
+    return ptc._handle_ptc_responses_streaming(
+        SimpleNamespace(_client=client), (), "gpt-4o", input_data, None, Path("/tmp"), executor, kwargs,
+        True, None, model.astream, {}, None, None)
+
+
+def test_a_question_during_a_run_joins_it():
+    """As with the live harnesses: taken in before the next model call; the rest answers it."""
+    client = Client()
+    hr._remember(client, "resp_0", "ptc", None, [{"role": "user", "content": "hi"}], "hello")
+    model = AsyncModel("```bash:execute\nsleep 1\n```", "Slept, and 2+2 is 4.")
+
+    async def go():
+        first = await _start(client, model, SlowExecutor(0.5), "sleep a bit", previous_response_id="resp_0")
+        first_events = []
+
+        async def read():
+            async for e in first:
+                first_events.append(e)
+        reading = asyncio.ensure_future(read())
+        await asyncio.sleep(0.2)  # the fence is running
+        second = await _start(client, model, SlowExecutor(0.5), "also, 2+2?", previous_response_id="resp_0")
+        second_events = [e async for e in second]
+        await reading
+        return first_events, second_events
+    first_events, second_events = asyncio.run(go())
+    assert any(getattr(e, "type", "") == "response.output_item.done" for e in first_events), "the fence's result"
+    texts = [getattr(e, "delta", "") for e in second_events]
+    assert "Slept, and 2+2 is 4." in texts and not any("Slept" in getattr(e, "delta", "") for e in first_events)
+    assert len(model.calls) == 2, "one run: no second loop for the question"
+    assert [m["content"] for m in model.calls[1]["input"]][-1] == "also, 2+2?", "after the fence's result"
+    record = hr._load(client, "resp_2")
+    assert [m["content"] for m in record["messages"] if m["role"] == "user"][-1] == "also, 2+2?"
+
+
+def test_interrupt_stops_a_run_and_its_fence():
+    from agentd import interrupt
+
+    client = Client()
+    hr._remember(client, "resp_0", "ptc", None, [{"role": "user", "content": "hi"}], "hello")
+    model = AsyncModel("```bash:execute\nsleep 60\n```", "never")
+    slow = SlowExecutor(60)
+
+    async def go():
+        stream = await _start(client, model, slow, "sleep long", previous_response_id="resp_0")
+        reading = asyncio.ensure_future(_drain(stream))
+        await asyncio.sleep(0.2)
+        assert await interrupt(client)
+        await asyncio.wait_for(reading, 2)
+        assert not client._ptc_runs, "the run is gone"
+    asyncio.run(go())
+    assert slow.cancelled and len(model.calls) == 1
+
+
+async def _drain(stream):
+    return [e async for e in stream]
