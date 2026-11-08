@@ -122,11 +122,16 @@ def session_files(harness: str, root: Path, session_id: str) -> list[Path]:
 
 
 def pull_in(harness: str, store: Path, native: Path | None, session_id: str) -> list[Path]:
-    """Bring one session's files from the native path into the store if newer there."""
+    """Bring one session's files from the native path into the store if newer there.
+    For Claude Code that includes the project's auto-memory (``memory/``, shared by its
+    sessions); sync_out already copies the sandbox's memory back."""
     copied = []
     if native is None:  # no file-based native copy (OpenCode)
         return copied
-    for src in session_files(harness, native, session_id):
+    files = session_files(harness, native, session_id)
+    if harness == "claude-code":
+        files += _files(native / "memory")
+    for src in files:
         dst = store / src.relative_to(native)
         if _copy_if_newer(src, dst):
             copied.append(dst)

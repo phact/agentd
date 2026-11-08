@@ -206,6 +206,11 @@ class Box:
         q = f"?limit={limit}&order={order}" + (f"&cursor={cursor}" if cursor else "")
         return await self._call("GET", f"/v1/legacy/claude-code/{session_id}{q}")
 
+    async def adopt(self, session_id: str, *, model: str | None = None) -> dict[str, Any]:
+        """Make a raw Claude Code session an agentd session that resumes it in a sandbox; returns the session."""
+        return await self._call("POST", f"/v1/legacy/claude-code/{session_id}/adopt",
+                                {"model": model} if model else {})
+
     @staticmethod
     def _turn(prompt: Any, **fields: Any) -> dict[str, Any]:
         return {"input": prompt, **{k: v for k, v in fields.items() if v is not None}}

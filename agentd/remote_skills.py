@@ -49,7 +49,7 @@ async def fleet_sessions(box: str, legacy: bool = False) -> list:
     """
     b = fleet().box(box)
     if legacy:
-        return [{k: s.get(k) for k in ("id", "title", "cwd", "modified")} for s in await b.legacy_sessions()]
+        return [{k: s.get(k) for k in ("id", "title", "cwd", "modified", "live")} for s in await b.legacy_sessions()]
     return [{k: s.get(k) for k in ("id", "title", "harness", "workspace", "owner", "last_activity", "sandbox",
                                     "running_response_id")} for s in await b.sessions()]
 
@@ -82,7 +82,8 @@ async def fleet_read(box: str, session: str, query: str = "", limit: int = 40) -
     return {"entries": entries, "more": page.get("next_cursor") is not None}
 
 
-async def fleet_start(box: str, prompt: str, workspace: str = "", harness: str = "", background: bool = False) -> dict:
+async def fleet_start(box: str, prompt: str, workspace: str = "", harness: str = "", background: bool = False,
+                      legacy_session: str = "") -> dict:
     """Start a new sandboxed agent session on a box with a first prompt.
 
     box: box name (must be drivable)
@@ -90,9 +91,14 @@ async def fleet_start(box: str, prompt: str, workspace: str = "", harness: str =
     workspace: workspace directory name on that box (default: a fresh one)
     harness: claude-code or codex (default: the box's default)
     background: return at once with a response id instead of waiting for the reply
+    legacy_session: continue this raw Claude Code session (an id from fleet_sessions legacy=true) in a sandbox
+        on its own project directory instead; workspace and harness don't apply. Not while it's open in a terminal.
     """
-    r = await _drivable(box).start(prompt, workspace=workspace or None, harness=harness or None,
-                                   background=background)
+    b = _drivable(box)
+    if legacy_session:
+        adopted = await b.adopt(legacy_session)
+        return _summary(await b.send(adopted["id"], prompt, background=background))
+    r = await b.start(prompt, workspace=workspace or None, harness=harness or None, background=background)
     return _summary(r)
 
 

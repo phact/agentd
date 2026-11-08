@@ -3,10 +3,17 @@
 These are sessions run directly on the host, outside agentd. agentd's own
 sandboxed sessions are copied there too (transcript sync), so they are left
 out: they are served as agentd sessions instead.
+
+A raw session can be adopted: it becomes an agentd session that resumes it
+in a sandbox on its project directory (see ``Server.h_legacy_adopt``). Only a
+session no running ``claude`` holds can be: Claude Code registers each running
+process in ``~/.claude/sessions/<pid>.json`` (its session id, pid and start
+time), and two processes appending to one transcript would split its history.
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -33,7 +40,7 @@ def _text(content: Any) -> str:
     return ""
 
 
-def _summary(path: Path) -> dict[str, Any]:
+def summary(path: Path) -> dict[str, Any]:
     """cwd and title (first real user message) from the head of a transcript."""
     cwd, title = None, None
     with path.open("rb") as f:
@@ -52,17 +59,57 @@ def _summary(path: Path) -> dict[str, Any]:
     return {"cwd": cwd, "title": title}
 
 
-def list_sessions(root: Path, exclude: set[str]) -> list[dict[str, Any]]:
-    """Newest first."""
+def sessions_dir(claude_projects: Path) -> Path:
+    """Claude Code's registry of running processes, beside ``projects`` in its config dir."""
+    return Path(claude_projects).parent / "sessions"
+
+
+def _alive(pid: int, proc_start: Any) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # exists, owned by someone else
+    stat = Path(f"/proc/{pid}/stat")
+    if proc_start and stat.is_file():  # Linux: a reused pid has another start time (field 22)
+        try:
+            return stat.read_text().rsplit(")", 1)[1].split()[19] == str(proc_start)
+        except (OSError, IndexError):
+            return False
+    return True
+
+
+def live_sessions(registry: Path) -> dict[str, dict[str, Any]]:
+    """Claude Code processes running now, by the session id each holds."""
+    out: dict[str, dict[str, Any]] = {}
+    if not registry.is_dir():
+        return out
+    for path in registry.glob("*.json"):
+        try:
+            rec = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        sid, pid = rec.get("sessionId"), rec.get("pid")
+        if isinstance(sid, str) and isinstance(pid, int) and _alive(pid, rec.get("procStart")):
+            out[sid] = rec
+    return out
+
+
+def list_sessions(root: Path, exclude: set[str], live: dict[str, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Newest first. ``live`` (from :func:`live_sessions`) marks the ones a running ``claude`` holds."""
     out = []
     if not root.is_dir():
         return out
+    live = live or {}
     for path in root.glob("*/*.jsonl"):
         if path.stem in exclude:
             continue
         st = path.stat()
+        proc = live.get(path.stem)
         out.append({"id": path.stem, "project": path.parent.name, "size": st.st_size,
-                    "modified": st.st_mtime, **_summary(path)})
+                    "modified": st.st_mtime, **summary(path),
+                    "live": {k: proc.get(k) for k in ("pid", "name", "status")} if proc else None})
     out.sort(key=lambda s: s["modified"], reverse=True)
     return out
 

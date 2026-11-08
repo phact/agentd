@@ -65,6 +65,23 @@ def test_sync_out_and_pull_in_both_layouts(tmp_path):
     assert (fresh / "2026/10/01/rollout-2026-10-01T00-00-00-t1.jsonl").read_text() == "codex v1"
 
 
+def test_claude_pull_in_brings_the_projects_memory(tmp_path):
+    store, native = tmp_path / "store", tmp_path / "native"
+    now = time.time()
+    _write(native / "s1.jsonl", "host session", now - 100)
+    _write(native / "other.jsonl", "another session", now - 100)
+    _write(native / "memory" / "MEMORY.md", "- [a](a.md)", now - 100)
+    _write(native / "memory" / "a.md", "a fact", now - 100)
+    assert {p.relative_to(store).as_posix() for p in tr.pull_in("claude-code", store, native, "s1")} == {
+        "s1.jsonl", "memory/MEMORY.md", "memory/a.md"}, "the session and the project's memory, not other sessions"
+
+    # Memory written in the sandbox goes back out; an older host copy doesn't come back over it.
+    _write(store / "memory" / "a.md", "a fact, revised", now)
+    assert "memory/a.md" in {p.relative_to(native).as_posix() for p in tr.sync_out(store, native)}
+    assert tr.pull_in("claude-code", store, native, "s1") == []
+    assert (native / "memory" / "a.md").read_text() == "a fact, revised"
+
+
 class FakeHarness:
     def __init__(self):
         self.calls = []

@@ -362,6 +362,107 @@ def test_legacy_sessions_exclude_agentd_ones(env):
     run(make, scenario)
 
 
+def _register(registry: Path, session_id: str, pid: int, proc_start: str | None = None):
+    """A Claude Code process entry, as in ~/.claude/sessions/<pid>.json."""
+    registry.mkdir(parents=True, exist_ok=True)
+    rec = {"pid": pid, "sessionId": session_id, "name": f"proc-{pid}", "status": "idle"}
+    if proc_start is not None:
+        rec["procStart"] = proc_start
+    (registry / f"{pid}.json").write_text(json.dumps(rec))
+
+
+def _own_proc_start() -> str | None:
+    stat = Path("/proc/self/stat")
+    return stat.read_text().rsplit(")", 1)[1].split()[19] if stat.is_file() else None
+
+
+def test_legacy_adopt_resumes_the_session_in_a_sandbox(env):
+    import subprocess
+
+    from agentd.harness.transcripts import claude_project_dirname
+
+    harness, root, make = env
+    proj = (root / "ws" / "proj").resolve()
+    proj.mkdir(parents=True)
+    projects, registry = root / "claude", root / "sessions"
+
+    def legacy_session(sid: str, cwd: Path):
+        path = projects / claude_project_dirname(cwd) / f"{sid}.jsonl"
+        _write_session(path, f"work on {sid}")
+        path.write_text(path.read_text().replace('"/w"', json.dumps(str(cwd))))
+
+    for sid in ("done-1", "open-1", "stale-1", "reused-1"):
+        legacy_session(sid, proj)
+    legacy_session("away-1", root / "elsewhere")
+    _register(registry, "open-1", os.getpid(), _own_proc_start())
+    gone = subprocess.Popen(["true"])
+    gone.wait()
+    _register(registry, "stale-1", gone.pid)  # the process exited; its entry stayed
+    _register(registry, "reused-1", 1, "1")   # a live pid, but not the process that registered
+
+    async def scenario(server, local, peer, other, anon):
+        _, listing = await local.call("GET", "/v1/legacy/claude-code")
+        live = {s["id"]: s["live"] for s in listing["data"]}
+        assert live["open-1"] == {"pid": os.getpid(), "name": f"proc-{os.getpid()}", "status": "idle"}
+        assert live["done-1"] is None and live["stale-1"] is None
+        if Path("/proc/1/stat").is_file():
+            assert live["reused-1"] is None, "a reused pid has another start time"
+
+        status, body = await peer.call("POST", "/v1/legacy/claude-code/done-1/adopt")
+        assert status == 403, "the box's own sessions: only local callers and drivers"
+        status, body = await local.call("POST", "/v1/legacy/claude-code/open-1/adopt")
+        assert status == 409 and "exit it first" in body["error"]["message"]
+        status, body = await local.call("POST", "/v1/legacy/claude-code/away-1/adopt")
+        assert status == 400 and "allowed root" in body["error"]["message"]
+        status, body = await local.call("POST", "/v1/legacy/claude-code/nope-1/adopt")
+        assert status == 404
+
+        status, s = await local.call("POST", "/v1/legacy/claude-code/done-1/adopt", json={"model": "opus"})
+        assert status == 200 and s["id"].startswith("ses_") and s["native_session_id"] == "done-1"
+        assert (s["harness"], s["workspace"], s["model"], s["title"]) == ("claude-code", str(proj), "opus",
+                                                                           "work on done-1")
+        status, _ = await local.call("POST", "/v1/legacy/claude-code/done-1/adopt")
+        assert status == 404, "adopted: no longer legacy"
+        _, listing = await local.call("GET", "/v1/legacy/claude-code")
+        assert "done-1" not in {x["id"] for x in listing["data"]}
+
+        # Its first turn resumes the Claude Code session by id; later ones continue from the last response.
+        status, r1 = await local.call("POST", "/v1/responses", json={"input": "carry on", "session_id": s["id"]})
+        assert status == 200 and harness.calls[-1]["kwargs"] == {"session_id": "done-1"}
+        assert harness.calls[-1]["harness_name"] == "claude-code" and harness.calls[-1]["cwd"] == proj
+        await local.call("POST", "/v1/responses", json={"input": "and more", "session_id": s["id"]})
+        assert harness.calls[-1]["kwargs"] == {"previous_response_id": r1["id"]}
+        _, listing = await local.call("GET", "/v1/legacy/claude-code")
+        assert "done-1" not in {x["id"] for x in listing["data"]}, "still adopted once the harness reports its own id"
+        _, s = await local.call("GET", f"/v1/sessions/{s['id']}")
+        assert s["adopted_from"] == "done-1"
+
+        status, s2 = await local.call("POST", "/v1/legacy/claude-code/stale-1/adopt")
+        assert status == 200, "a registry entry whose process is gone doesn't hold the session"
+        return s2
+
+    run(make, scenario)
+
+
+def test_legacy_adopt_by_a_driver_peer(env):
+    from agentd.harness.transcripts import claude_project_dirname
+
+    _, root, make = env
+    proj = (root / "ws" / "p").resolve()
+    proj.mkdir(parents=True)
+    path = root / "claude" / claude_project_dirname(proj) / "raw-9.jsonl"
+    _write_session(path, "hello")
+    path.write_text(path.read_text().replace('"/w"', json.dumps(str(proj))))
+
+    async def scenario(server, local, peer, other, anon):
+        status, s = await peer.call("POST", "/v1/legacy/claude-code/raw-9/adopt")
+        assert status == 200 and s["owner"] == PEER
+        status, _ = await other.call("POST", "/v1/responses", json={"input": "x", "session_id": s["id"]})
+        assert status == 403, "an adopted session belongs to whoever adopted it"
+
+    run(make, scenario, drivers=[PEER])
+
+
 def test_page_jsonl_both_directions(tmp_path):
     path = tmp_path / "t.jsonl"
     long = "x" * 200_000  # longer than a read chunk
