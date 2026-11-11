@@ -583,7 +583,7 @@ class Browser:
     def _base_unlock(self) -> tuple[list[str], Any] | None:
         """(the base profile's fnox key, an unlocker) when the encrypted base is locked."""
         p = self.profile
-        if p is None or not p.key or p.password is not None:
+        if p is None or not p.key or p.password is not None or p.key_held:
             return None
         cwd = Path(p.fnox_cwd or self.fnox_cwd or os.getcwd()).resolve()
         missing = fnox.uncached([p.key], cwd)
@@ -627,6 +627,14 @@ class Browser:
         if status not in _GRANTED:
             raise BrowserAccessError(f"the browser profile is locked in fnox: unlock approval {approval.id} is "
                                      f"{status}")
+
+    async def unlock_profile(self) -> None:
+        """Read the encrypted base profile's key now, asking for an unlock if fnox has it locked,
+        rather than when the browser is next opened (with ``profile.hold_key`` it's kept)."""
+        if self.profile is None or not self.profile.key or self.profile.key_held:
+            return
+        await self._unlock_base()
+        await asyncio.to_thread(self.profile._password)
 
     # ------------------------------------------------------------------ #
     # Logins and their approvals

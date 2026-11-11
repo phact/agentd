@@ -207,7 +207,9 @@ class Clone:
 class BaseProfile:
     """The long-lived profile agent sessions clone. ``key``: the fnox secret holding the encrypted disk
     image's password (None: a plain directory, e.g. for tests or a machine you trust). ``root``: where
-    it lives (default ``<home>/browser``, ``home`` defaulting to ``~/.agentd``)."""
+    it lives (default ``<home>/browser``, ``home`` defaulting to ``~/.agentd``). ``hold_key``: once
+    read, keep the password in memory for this process, so neither a fnox clear (the vault changed)
+    nor its daemon's idle exit locks the profile again; only a restart does."""
 
     root: Path | None = None
     key: str | None = None
@@ -215,6 +217,8 @@ class BaseProfile:
     idle_days: float = IDLE_DAYS
     password: Callable[[], str] | None = field(default=None, repr=False)  # overrides fnox (tests)
     home: Path | str | None = None
+    hold_key: bool = False
+    _held: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.root is None:
@@ -231,12 +235,21 @@ class BaseProfile:
 
     # -- encryption ----------------------------------------------------------
 
+    @property
+    def key_held(self) -> bool:
+        return self._held is not None
+
     def _password(self) -> str:
         if self.password is not None:
             return self.password()
+        if self._held is not None:
+            return self._held
         from agentd import fnox
 
-        return fnox.get(self.key, Path(self.fnox_cwd or os.getcwd()).resolve())  # SecretMissing if locked
+        value = fnox.get(self.key, Path(self.fnox_cwd or os.getcwd()).resolve())  # SecretMissing if locked
+        if self.hold_key:
+            self._held = value
+        return value
 
     @contextlib.contextmanager
     def mounted(self) -> Iterator[Path]:
