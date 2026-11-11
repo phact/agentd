@@ -62,6 +62,7 @@ from agentd import secrets as host_secrets
 from agentd.devices.browser_profile import ROOT, BaseProfile, Clone, site_of
 from agentd.sandbox.base import use_home
 from agentd.devices.browser_proxy import PolicyProxy
+from agentd.devices.browser_scope import Scope
 
 logger = logging.getLogger(__name__)
 
@@ -482,6 +483,51 @@ _RESOURCE = {"Document": "a frame", "Image": "an image", "Script": "a script", "
              "Ping": "a tracking ping", "Stylesheet": "a stylesheet", "Font": "a font", "Media": "media"}
 
 
+_SCOPE_SEEN_MAX = 2000  # distinct requests a scoped session's report keeps
+# Added to a scoped session's pages and scripts (a worker's policy is its script's): fetch and
+# XHR as before, no ws: or wss:. A site's own policy still applies (the stricter of the two).
+_SCOPE_CSP = "connect-src http: https: data: blob:"
+_SCOPE_CSP_KINDS = ("Document", "Script", "Other")
+
+
+def _runs_script(headers: list[dict[str, str]]) -> bool:
+    """Whether a document's response is a page (HTML, XML, SVG, or no type given: Chrome guesses)
+    rather than a file it shows or saves."""
+    got = {h["name"].lower(): h["value"].lower() for h in headers}
+    kind = got.get("content-type", "")
+    return not got.get("content-disposition", "").startswith("attachment") and (
+        not kind.strip() or any(k in kind for k in ("html", "xml", "svg")))
+
+
+class _ScopedApprovals:
+    """A scoped session's approver: a fingerprint to unlock its login's secrets in fnox, a retry
+    after sign-ins that failed, and nothing that would widen what it may do."""
+
+    def __init__(self, approvals: Any):
+        self._approvals = approvals
+
+    @property
+    def items(self) -> dict:
+        return self._approvals.items
+
+    def request(self, kind: str, session: str, details: dict[str, Any], reason: str = "", unlock: Any = None) -> Any:
+        if kind not in ("unlock", "browser_login_retry"):
+            raise BrowserAccessError("a scoped browser session can't ask for more than its scope allows")
+        return self._approvals.request(kind, session, details, reason, unlock=unlock)
+
+    async def wait(self, *args: Any, **kwargs: Any) -> str:
+        return await self._approvals.wait(*args, **kwargs)
+
+    def saved_logins(self) -> list[str]:
+        return []
+
+    def saved_sites(self) -> list[str]:
+        return []
+
+    def saved_site_denies(self) -> list[str]:
+        return []
+
+
 def _short_url(url: str) -> str:
     """Scheme, host and path: no query (long, and can carry ids), at most 120 characters."""
     u = urlsplit(url)
@@ -529,6 +575,7 @@ class Browser:
     fnox_cwd: str | Path | None = None    # where fnox finds the login secrets
     lease_until: float = 0.0
     home: str | Path | None = None        # where login attempts and locks go without a profile (default ~/.agentd)
+    scope: Scope | None = None            # a narrow session: only what it allows, nothing asked (see scoped())
     _proc: Any = field(default=None, repr=False)
     _pipe: _Pipe | None = field(default=None, repr=False)
     _session: str | None = field(default=None, repr=False)
@@ -564,6 +611,12 @@ class Browser:
     _fitted: dict[str, tuple] = field(default_factory=dict, repr=False)   # tab session -> the viewport it's sized to
     _blocked: list[str] = field(default_factory=list, repr=False)
     _lock: asyncio.Lock | None = field(default=None, repr=False)
+    _scope_seen: dict[tuple, int] = field(default_factory=dict, repr=False)  # (allowed, method, host, path, type) -> times
+    _scope_pages: int = field(default=0, repr=False)                      # pages a scoped session has opened
+    _scope_until: float = field(default=0.0, repr=False)                  # when its minutes end
+    _scope_broken: str = field(default="", repr=False)                    # it got around its rules: why it ended
+    _scope_sockets: dict[str, str] = field(default_factory=dict, repr=False)  # WebSocket request id -> its URL
+    _socket_barred: set[str] = field(default_factory=set, repr=False)  # hosts shut by _on_websocket
 
     def __post_init__(self) -> None:
         self.chrome = self.chrome or find_chrome()
@@ -575,6 +628,50 @@ class Browser:
         if self.profile is not None:
             return self.profile.root
         return use_home(self.home) / "browser" if self.home is not None else ROOT
+
+    # ------------------------------------------------------------------ #
+    # Scoped sessions
+    # ------------------------------------------------------------------ #
+
+    def scoped(self, scope: Scope, workspace: str | Path | None = None) -> "Browser":
+        """A separate session held to ``scope`` (browser_scope): its own Chrome, on a clone of
+        the same base profile, that may make only the requests the scope allows and fill only
+        its login. It needs no lease and asks nobody for anything, except a fingerprint when
+        its login's secrets are locked in fnox. ``workspace``: where its downloads go and its
+        uploads come from (None: it has neither)."""
+        if scope.login is not None and scope.login not in self.logins:
+            raise LookupError(f"no login configured for {scope.login!r} (have: {sorted(self.logins)})")
+        return Browser(workspace=workspace, logins={scope.login: self.logins[scope.login]} if scope.login else {},
+                       allowed=True, logins_allowed={scope.login} if scope.login else False, profile=self.profile,
+                       approvals=_ScopedApprovals(self.approvals) if self.approvals is not None else None,
+                       chrome=self.chrome, fnox_cwd=self.fnox_cwd, home=self.home, scope=scope)
+
+    def _scope_over(self) -> str | None:
+        """Why a scoped session may do no more, if so."""
+        if self.scope is None:
+            return None
+        if self._scope_broken:
+            return self._scope_broken
+        if self._scope_until and time.time() >= self._scope_until:
+            return f"this session's {self.scope.minutes:g} minutes are up"
+        if self.scope.pages is not None and self._scope_pages > self.scope.pages:
+            return f"this session opened its {self.scope.pages} pages"
+        return None
+
+    def scope_report(self) -> dict[str, Any]:
+        """What a scoped session did: the requests it made and the ones held back (method, host,
+        path, kind, times; never query strings), and the pages it opened."""
+        allowed, blocked = [], []
+        for key, times in self._scope_seen.items():
+            if key != (None,):
+                ok, method, host, path, kind = key
+                (allowed if ok else blocked).append({"method": method, "host": host, "path": path, "kind": kind,
+                                                     "times": times})
+        over = self._scope_over()
+        pages = min(self._scope_pages, self.scope.pages or self._scope_pages) if self.scope is not None else 0
+        return {"pages": pages, "allowed": allowed, "blocked": blocked,
+                **({"more": self._scope_seen[(None,)]} if (None,) in self._scope_seen else {}),
+                **({"ended": over} if over else {})}
 
     # ------------------------------------------------------------------ #
     # Lease
@@ -600,6 +697,10 @@ class Browser:
         return {"id": approval.id, "status": approval.status}
 
     async def _check(self) -> None:
+        over = self._scope_over()
+        if over is not None:
+            await self.close()
+            raise BrowserAccessError(f"{over}: it can't do more")
         if self.allowed:
             return
         if self._pending and self.approvals is not None:
@@ -859,13 +960,18 @@ class Browser:
 
     def _proxy_allows(self, host: str) -> bool:
         host = host.lower()
+        if self.scope is not None:  # hosts only here; _on_scoped_request holds the rest back
+            return self.scope.reaches(host) and self._scope_over() is None
         if not self._allowlisted(host):
             return False
         # The proxy sees hosts, not paths: a URL granted on its own opens its exact host here,
         # and _on_request holds the rest of that host's paths back.
+        if self._gate_closed(host) is None:
+            return True
+        if host in self._socket_barred:  # a page opened a WebSocket there (_on_websocket)
+            return False
         urls = [*self._site_grants, *(self.approvals.saved_sites() if self.approvals is not None else [])]
-        return self._gate_closed(host) is None or any(
-            "://" in u and (urlsplit(u).hostname or "") == host for u in urls)
+        return any("://" in u and (urlsplit(u).hostname or "") == host for u in urls)
 
     def request_site(self, site: str, reason: str) -> dict[str, Any]:
         site = site_of(site)
@@ -880,7 +986,9 @@ class Browser:
         return {"id": approval.id, "status": approval.status}
 
     def _blocked_urls(self) -> list[str]:
-        """WebSockets to gated sites without a grant (request interception doesn't see them)."""
+        """WebSockets to gated sites without a grant (request interception doesn't see them).
+        Chrome 157 opens them all the same: the proxy refuses the site's hosts, and
+        _on_websocket shuts the one a granted URL had opened there."""
         return [f"{scheme}://{h}/*" for site in sorted(self._gated_sites()) if not self._site_granted(site)
                 for scheme in ("ws", "wss") for h in (site, f"*.{site}")]
 
@@ -969,11 +1077,18 @@ class Browser:
             "Target.detachedFromTarget": self._on_detached, "Page.javascriptDialogOpening": self._on_dialog,
             "Page.javascriptDialogClosed": self._on_dialog_closed, "Page.fileChooserOpened": self._on_file_chooser,
             "Page.screencastFrame": self._on_screencast_frame, "Browser.downloadWillBegin": self._on_download_begin,
-            "Browser.downloadProgress": self._on_download_progress})
-        self._download_dir.mkdir(parents=True, exist_ok=True)
-        await self._pipe.send("Browser.setDownloadBehavior", {
-            "behavior": "allowAndName", "downloadPath": str(self._download_dir.resolve()), "eventsEnabled": True})
-        await self._send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
+            "Browser.downloadProgress": self._on_download_progress,
+            "Network.webSocketCreated": self._on_websocket,
+            "Network.webSocketWillSendHandshakeRequest": self._on_websocket})
+        if self.scope is not None and self.scope.minutes and not self._scope_until:
+            self._scope_until = time.time() + 60 * self.scope.minutes
+        if self.scope is not None and self.workspace is None:
+            await self._pipe.send("Browser.setDownloadBehavior", {"behavior": "deny"})  # nowhere to put them
+        else:
+            self._download_dir.mkdir(parents=True, exist_ok=True)
+            await self._pipe.send("Browser.setDownloadBehavior", {
+                "behavior": "allowAndName", "downloadPath": str(self._download_dir.resolve()), "eventsEnabled": True})
+        await self._send("Fetch.enable", {"patterns": self._fetch_patterns()})
         await asyncio.gather(*self._setup_page(self._session), return_exceptions=True)
         # Every other target (new tabs and popups, iframes in their own process, workers) is held
         # at start until its requests are intercepted too.
@@ -985,11 +1100,12 @@ class Browser:
         queued: list[asyncio.Future] = []
         try:
             if info.get("targetId") != self._page_target and info.get("type") in _POLICED_TARGETS:
-                await self._pipe.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]},
-                                      child)
+                await self._pipe.send("Fetch.enable", {"patterns": self._fetch_patterns()}, child)
                 if info.get("type") in ("page", "iframe"):
                     await self._pipe.send("Target.setAutoAttach", _AUTO_ATTACH, child)
                     queued = self._setup_page(child)
+                else:  # a worker's WebSockets are noticed too (_on_websocket)
+                    queued = [asyncio.ensure_future(self._pipe.send("Network.enable", {}, child))]
                 if info.get("type") == "page":
                     self._pages[info["targetId"]] = child
                 elif info.get("type") == "iframe" and session:  # its frame id is its target id
@@ -1137,7 +1253,99 @@ class Browser:
                 result["notes"], self._notes = self._notes, []
         return host_secrets.scrub(result)
 
+    def _fetch_patterns(self) -> list[dict[str, str]]:
+        """Every request, before it's sent; in a scoped session its response too (_on_scoped_response)."""
+        return [{"urlPattern": "*", "requestStage": stage}
+                for stage in ("Request", *(("Response",) if self.scope is not None else ()))]
+
+    def _scope_saw(self, allowed: bool, method: str, parts: Any, kind: str) -> None:
+        key = (allowed, method, (parts.hostname or "").lower() + (f":{parts.port}" if parts.port else ""),
+               parts.path or "/", kind)
+        if key in self._scope_seen or len(self._scope_seen) < _SCOPE_SEEN_MAX:
+            self._scope_seen[key] = self._scope_seen.get(key, 0) + 1
+        else:
+            self._scope_seen[(None,)] = self._scope_seen.get((None,), 0) + 1  # more than the report keeps
+
+    async def _on_scoped_response(self, params: dict, session: str | None) -> None:
+        """No WebSockets in a scoped session (the gate never sees what they carry): every page
+        and worker script arrives with a policy that has Chrome refuse to open one."""
+        rid = {"requestId": params["requestId"]}
+        status, kind = params.get("responseStatusCode"), params.get("resourceType")
+        headers = params.get("responseHeaders") or []
+        policy = {"name": "Content-Security-Policy", "value": _SCOPE_CSP}
+        try:
+            if not status or status in (204, 205) or 300 <= status < 400 or kind not in _SCOPE_CSP_KINDS \
+                    or (kind == "Document" and not _runs_script(headers)):
+                await self._pipe.send("Fetch.continueRequest", rid, session)
+            elif kind != "Document":  # a worker's policy is its script's
+                await self._pipe.send("Fetch.continueResponse", {**rid, "responseCode": status,
+                                                                 "responseHeaders": [*headers, policy]}, session)
+            else:
+                # Chrome reads a page's policy from the response as it came, whatever headers are
+                # added to it here: so the page is handed over anew, whole (decoded: no encoding).
+                body = await self._pipe.send("Fetch.getResponseBody", rid, session)
+                data = body["body"] if body.get("base64Encoded") else base64.b64encode(body["body"].encode()).decode()
+                kept = [h for h in headers if h["name"].lower() not in ("content-encoding", "content-length")]
+                await self._pipe.send("Fetch.fulfillRequest", {**rid, "responseCode": status, "body": data,
+                                                               "responseHeaders": [*kept, policy]}, session)
+        except (RuntimeError, ConnectionError, asyncio.TimeoutError, KeyError):
+            with contextlib.suppress(RuntimeError, ConnectionError, asyncio.TimeoutError):  # not without its policy
+                await self._pipe.send("Fetch.failRequest", {**rid, "errorReason": "BlockedByClient"}, session)
+
+    async def _on_websocket(self, params: dict, session: str | None) -> None:
+        """A scoped session opened a WebSocket all the same: it ends, there and then. Any
+        other: one to a gated site without a grant gets nowhere (a URL granted on its own had
+        opened its host at the proxy, which can't tell a socket from that URL): its host is
+        shut for the rest of the browser session, the granted URL with it, or until the site
+        itself is granted."""
+        if "url" in params:  # webSocketCreated: where to; the handshake's event, next, doesn't say
+            self._scope_sockets[params.get("requestId", "")] = params["url"]
+            host = (urlsplit(params["url"]).hostname or "").lower()
+            if self.scope is None and host and host not in self._socket_barred and self._gate_closed(host):
+                self._socket_barred.add(host)
+                cut = self._proxy.cut(host) if self._proxy is not None else 0
+                logger.warning("browser: a page opened a WebSocket to %s without a grant for its site; "
+                               "the host is shut for this session (%d connection(s) cut)", host, cut)
+                self._notes.append(f"a page tried a WebSocket to {host}, a site you have no grant for; agentd "
+                                   f"cut it and shut {host} for the rest of this browser session")
+            return
+        if self.scope is None or self._scope_broken:
+            return
+        parts = urlsplit(self._scope_sockets.get(params.get("requestId", ""), ""))
+        self._scope_saw(False, "GET", parts, "WebSocket")
+        self._scope_broken = f"a page opened a WebSocket to {parts.hostname}, which a scoped session may not"
+        await self.close()
+
+    async def _on_scoped_request(self, params: dict, session: str | None) -> None:
+        """A scoped session's gate: its rules decide, alone (nobody is asked), until its pages
+        or minutes run out."""
+        if "responseStatusCode" in params or "responseErrorReason" in params:
+            return await self._on_scoped_response(params, session)
+        request = params.get("request", {})
+        url, method = request.get("url", ""), str(request.get("method") or "GET").upper()
+        parts = urlsplit(url)
+        local = url.startswith(("data:", "blob:", "about:", "chrome:"))
+        allowed = local or (self.scope.allows(method, url) and self._scope_over() is None)
+        if (allowed and not local and params.get("resourceType") == "Document" and not params.get("redirectedRequestId")
+                and params.get("frameId") in {self._page_target, *self._pages}):
+            self._scope_pages += 1  # a page the session opened (not a redirect's next hop, not a frame)
+            allowed = self._scope_over() is None
+        if not local:
+            self._scope_saw(allowed, method, parts, params.get("resourceType") or "")
+            if allowed and parts.hostname:
+                self._note_site(site_of(parts.hostname.lower()))
+        try:
+            if allowed:
+                await self._pipe.send("Fetch.continueRequest", {"requestId": params["requestId"]}, session)
+            else:
+                await self._pipe.send("Fetch.failRequest", {"requestId": params["requestId"],
+                                                            "errorReason": "BlockedByClient"}, session)
+        except (RuntimeError, ConnectionError, asyncio.TimeoutError):
+            pass
+
     async def _on_request(self, params: dict, session: str | None) -> None:
+        if self.scope is not None:
+            return await self._on_scoped_request(params, session)
         url = params.get("request", {}).get("url", "")
         host = (urlsplit(url).hostname or "").lower()
         local = url.startswith(("data:", "blob:", "about:", "chrome:"))
@@ -1237,6 +1445,7 @@ class Browser:
         self._refs, self._nodes, self._ref_doc, self._chooser, self._cast = {}, {}, None, None, None
         self._login_grants.clear()  # "session" approvals end with the session
         self._site_grants.clear()
+        self._socket_barred.clear()
         # A Deny lasts the session too: asked about again next time (still pending: still waited on).
         self._site_pending = {e: i for e, i in self._site_pending.items() if self.approvals is not None
                               and getattr(self.approvals.items.get(i), "status", "") == "pending"}
@@ -1292,7 +1501,10 @@ class Browser:
                 host = (urlsplit(url).hostname or "").lower()
                 gated = self._gate_closed(host) if host else None
                 error = result["errorText"]
-                if gated is not None:
+                if self.scope is not None:
+                    if self._scope_over() or not self.scope.allows("GET", url):
+                        error = self._scope_over() or f"outside this session's scope: GET {_short_url(url)}"
+                elif gated is not None:
                     error = (f"{gated} holds your signed-in session and this session has no grant for it: call "
                              f"request_site({gated!r}, reason)" + (" (or request_login)" if any(
                                  gated in self._login_sites(n) for n in self.logins) else ""))
@@ -1898,6 +2110,8 @@ class Browser:
                                                            **({} if png else {"quality": 80})})
         data = base64.b64decode(shot["data"])
         width, height = _png_size(data) if png else _jpeg_size(data)
+        if self.workspace is None and self.scope is not None:
+            raise BrowserAccessError("this session has no folder to keep a screenshot in")
         base = Path(self.workspace or ".") / ".agentd" / "browser"
         base.mkdir(parents=True, exist_ok=True)
         path = base / f"page-{int(time.time() * 1000)}.{'png' if png else 'jpg'}"
@@ -2445,6 +2659,8 @@ def enable_browser_skills(browser: Browser, tools: Any = None) -> None:
     target = tools if tools is not None else GLOBAL_TOOLS
     for func in TOOLS:
         own = func if tools is None else bind(func, _CURRENT, browser)
+        if browser.scope is not None and func in (request_browser, request_login, request_site, browser_ask_human):
+            continue  # a scoped session has what its scope gives, and nobody to ask for more
         if func is request_browser:
             a = browser.approvals if not browser.allowed else None
             register_request_tool(own, a, *([a.wait_note()] if a else []), tools=target)

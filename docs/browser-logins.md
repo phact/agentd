@@ -281,7 +281,16 @@ Found while building it, and how it's handled:
 - **WebSockets bypass request interception** (CDP `Fetch` never sees them; so
   did the old allowlist). Gated sites' WebSockets are blocked with
   `Network.setBlockedURLs`; the newer allow/block `urlPatterns` didn't block
-  WebSockets in Chrome 155. For everything else, including an allowlist's "all
+  WebSockets in Chrome 155, and Chrome 157 opens them past `setBlockedURLs`
+  too. What holds either way is the proxy: it refuses a gated site's hosts
+  until the site is granted. One host it can't refuse is the host of a URL
+  granted on its own (an ad pixel allowed always): the proxy sees hosts, not
+  paths. So a WebSocket created to a gated site with no grant for the site
+  (`Network.webSocketCreated`, on pages, frames and workers) shuts its host at
+  the proxy for the rest of the browser session, cuts the connections open to
+  it (`PolicyProxy.cut`), and tells the agent in the next result's `notes`.
+  The granted URL stops loading with it, until the site itself is granted.
+  For everything else, including an allowlist's "all
   but these hosts", Chrome is pointed at a local **policy proxy**
   (`--proxy-server`, loopback included) that refuses `CONNECT` and absolute-URI
   requests to hosts the allowlist or the gate refuses, one request per

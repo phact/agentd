@@ -85,6 +85,9 @@ class SandboxSession:
     egress: Any = None
     # Where this session's sockets and sandbox state live (see agentd.sandbox.base.use_home).
     home: Path = DEFAULT_HOME
+    # False: no model endpoints and no transcript folders (a sandbox that only runs code:
+    # its one way out is the bridge).
+    models: bool = True
 
     def __post_init__(self) -> None:
         if self.backend not in BACKENDS:
@@ -107,28 +110,34 @@ class SandboxSession:
         from agentd.harness import default_transcript_mounts
 
         root = self.transcripts_root or (self.home / "transcripts" if self.home != DEFAULT_HOME else None)
-        for name, mount in default_transcript_mounts(self.workspace, root).items():
-            self.transcripts.setdefault(name, mount)
+        if self.models:
+            for name, mount in default_transcript_mounts(self.workspace, root).items():
+                self.transcripts.setdefault(name, mount)
         self.workspace.mkdir(parents=True, exist_ok=True)
         self.bridge_socket_path.parent.mkdir(parents=True, exist_ok=True)
 
         run_dir = self.home / "run"
-        anthropic = ModelProxy(
-            run_dir / f"{self.tag}-anthropic.sock",
-            self.anthropic_credentials or default_anthropic_credentials(),
-        )
-        upstream, self.openai_credentials, prefixes = default_openai_upstream()
-        openai = ModelProxy(run_dir / f"{self.tag}-openai.sock", self.openai_credentials, upstream, prefixes)
-        proxies = [anthropic, openai]
+        model_endpoints: dict[str, Endpoint] = {}
         tls_endpoints: dict[str, Endpoint] = {}
-        if upstream.startswith("https://chatgpt.com"):
-            from agentd.sandbox.tls import server_context
+        proxies: list[ModelProxy] = []
+        if self.models:
+            anthropic = ModelProxy(
+                run_dir / f"{self.tag}-anthropic.sock",
+                self.anthropic_credentials or default_anthropic_credentials(),
+            )
+            upstream, self.openai_credentials, prefixes = default_openai_upstream()
+            openai = ModelProxy(run_dir / f"{self.tag}-openai.sock", self.openai_credentials, upstream, prefixes)
+            proxies = [anthropic, openai]
+            model_endpoints = {"anthropic": Endpoint(ANTHROPIC_ENDPOINT, ("unix", str(anthropic.socket_path))),
+                               "openai": Endpoint(OPENAI_ENDPOINT, ("unix", str(openai.socket_path)))}
+            if upstream.startswith("https://chatgpt.com"):
+                from agentd.sandbox.tls import server_context
 
-            chatgpt = ModelProxy(run_dir / f"{self.tag}-chatgpt.sock", self.openai_credentials, upstream,
-                                 prefixes, ssl_context=server_context("chatgpt.com"))
-            proxies.append(chatgpt)
-            tls_endpoints["chatgpt.com"] = Endpoint(
-                ("tcp", TLS_HOSTS["chatgpt.com"], 443), ("unix", str(chatgpt.socket_path)))
+                chatgpt = ModelProxy(run_dir / f"{self.tag}-chatgpt.sock", self.openai_credentials, upstream,
+                                     prefixes, ssl_context=server_context("chatgpt.com"))
+                proxies.append(chatgpt)
+                tls_endpoints["chatgpt.com"] = Endpoint(
+                    ("tcp", TLS_HOSTS["chatgpt.com"], 443), ("unix", str(chatgpt.socket_path)))
         # Credentials are only read when a request arrives, so starting them is free.
         for proxy in proxies:
             await proxy.start()
@@ -163,8 +172,7 @@ class SandboxSession:
             read_only_mounts=dict(self.read_only_mounts),
             endpoints={
                 "bridge": Endpoint(("unix", SANDBOX_BRIDGE_SOCKET), ("unix", str(self.bridge_socket_path))),
-                "anthropic": Endpoint(ANTHROPIC_ENDPOINT, ("unix", str(anthropic.socket_path))),
-                "openai": Endpoint(OPENAI_ENDPOINT, ("unix", str(openai.socket_path))),
+                **model_endpoints,
                 **tls_endpoints,
             },
             cpus=self.cpus,
@@ -202,6 +210,8 @@ class SandboxSession:
         a sandbox-side endpoint on the next free port in UPSTREAM_PORTS."""
         if self.sandbox is None:
             raise RuntimeError("the sandbox session is not running")
+        if not self.models:
+            raise RuntimeError("this sandbox session has no model endpoints (models=False)")
         async with self._upstream_lock:
             if upstream in self._upstreams:
                 return self._upstreams[upstream]

@@ -5,11 +5,13 @@ to, but not WebSockets, and a target it never attached to sees none. Pointing
 Chrome at this proxy (``--proxy-server``, loopback included) puts one more
 check under everything: ``CONNECT host:port`` (HTTPS, WSS) and absolute-URI
 requests (HTTP, WS) are refused with a 403 unless ``allowed(host)`` says yes.
-Bytes are relayed untouched, so sites see Chrome's own TLS.
+Bytes are relayed untouched, so sites see Chrome's own TLS. ``cut(host)`` closes
+the connections open to a host (one that stopped being allowed).
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from typing import Callable
 from urllib.parse import urlsplit
@@ -23,6 +25,7 @@ class PolicyProxy:
         self.allowed = allowed
         self.port: int | None = None
         self._server: asyncio.base_events.Server | None = None
+        self._open: dict[str, set[tuple[asyncio.StreamWriter, asyncio.StreamWriter]]] = {}  # host -> its connections
 
     async def start(self) -> int:
         self._server = await asyncio.start_server(self._client, "127.0.0.1", 0)
@@ -38,7 +41,17 @@ class PolicyProxy:
                 pass
             self._server = None
 
+    def cut(self, host: str) -> int:
+        """Close every connection open to ``host``; how many."""
+        pairs = self._open.pop(host.lower(), set())
+        for pair in pairs:
+            for w in pair:
+                with contextlib.suppress(Exception):
+                    w.close()
+        return len(pairs)
+
     async def _client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        pair = host = up_w = None
         try:
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 30)
             line, _, rest = head.partition(b"\r\n")
@@ -49,6 +62,10 @@ class PolicyProxy:
                 if not self.allowed(host):
                     return await _refuse(writer, host)
                 up_r, up_w = await asyncio.wait_for(asyncio.open_connection(host, int(port)), 15)
+                if not self.allowed(host):  # it closed while this connected
+                    return await _refuse(writer, host)
+                pair = (writer, up_w)
+                self._open.setdefault(host.lower(), set()).add(pair)
                 writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await writer.drain()
             else:
@@ -58,6 +75,10 @@ class PolicyProxy:
                     return await _refuse(writer, host or target)
                 up_r, up_w = await asyncio.wait_for(
                     asyncio.open_connection(host, url.port or (443 if url.scheme == "https" else 80)), 15)
+                if not self.allowed(host):
+                    return await _refuse(writer, host)
+                pair = (writer, up_w)
+                self._open.setdefault(host.lower(), set()).add(pair)
                 path = (url.path or "/") + (f"?{url.query}" if url.query else "")
                 headers = [h for h in rest.split(b"\r\n") if h]
                 upgrade = any(h.lower().startswith(b"upgrade:") for h in headers)
@@ -76,10 +97,12 @@ class PolicyProxy:
         except Exception:
             logger.exception("browser proxy failed")
         finally:
-            try:
-                writer.close()
-            except Exception:
-                pass
+            if pair is not None:
+                self._open.get(host.lower(), set()).discard(pair)
+            for w in (writer, up_w):
+                if w is not None:
+                    with contextlib.suppress(Exception):
+                        w.close()
 
 
 async def _refuse(writer: asyncio.StreamWriter, host: str) -> None:

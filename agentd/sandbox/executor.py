@@ -93,6 +93,7 @@ class SandboxExecutor:
         approvals: Any = None,
         home: Path | str | None = None,
         tools: Any = None,
+        models: bool = True,
     ):
         """``transcripts_dir``: root for harness transcript stores (default
         ``<home>/transcripts``). ``sync_transcripts``: also copy them to
@@ -106,7 +107,9 @@ class SandboxExecutor:
         sessions, transcripts, harness records; default ``~/.agentd``, see
         :func:`~agentd.sandbox.base.use_home`).
         ``tools``: the host tools its sandbox may call (an
-        :class:`agentd.tool_decorator.ToolSet`; default: every ``@tool``)."""
+        :class:`agentd.tool_decorator.ToolSet`; default: every ``@tool``).
+        ``models=False``: a sandbox that only runs code, with no model endpoints
+        and no transcript folders (no harness can run in it)."""
         self.rootfs = Path(rootfs) if not colima else rootfs
         self.image = image
         self.colima = colima
@@ -127,6 +130,7 @@ class SandboxExecutor:
             from agentd.tool_decorator import GLOBAL_TOOLS
             tools = GLOBAL_TOOLS
         self.tools = tools
+        self.models = models
         self.skills_dir: Path | None = None  # set by PTC's setup_skills_directory
         self.egress = egress  # agentd.egress.Egress: network access (libkrun only)
         self.approvals = approvals if approvals is not None else getattr(egress, "approvals", None)
@@ -331,6 +335,7 @@ class SandboxExecutor:
                     writable_mounts=self.writable_mounts,
                     egress=self.egress,
                     home=use_home(self.home),
+                    models=self.models,
                 )
                 await session.start()
                 self.session = session

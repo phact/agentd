@@ -164,6 +164,45 @@ The live view and the person's input are a Python API for the app that runs
   type only, never typed text. Anything the person navigates to is policed
   like the agent's clicks, and the hand-off grants nothing beyond the lease.
 
+## Scoped sessions
+
+`browser.scoped(scope)` is a second browser held to a `Scope`
+(`agentd/devices/browser_scope.py`): its own Chrome, on a clone of the same
+base profile. It is for a workflow a person approved once, by what it may
+reach, rather than by watching it:
+
+```python
+scope = Scope.from_dict({
+    "login": "www.example.com", "pages": 20, "minutes": 5,
+    "allow": [{"host": "*.example.com"},
+              {"host": "www.example.com", "methods": ["POST"], "paths": ["/search"]}]})
+session = browser.scoped(scope)
+enable_browser_skills(session, tools=its_tools)
+...
+await session.close()
+session.scope_report()
+```
+
+- **The rules decide, alone.** A request no rule allows (by host, method
+  and path) fails. Nothing is asked: there is no lease, and no host, site or
+  login approval. The tools that ask (`request_browser`, `request_login`,
+  `request_site`, `browser_ask_human`) aren't registered for it.
+- **One login.** Only the scope's login is configured in the session, and
+  it needs no approval. A fingerprint is still asked for when its secrets
+  are locked in fnox.
+- **Limits.** `pages` counts top-level loads; `minutes` runs from the first
+  use. Past either, every request fails and the next tool call closes the
+  session with the reason.
+- **No WebSockets.** The gate sees a request, not what a socket carries
+  after it. Pages and worker scripts are given a `connect-src` policy
+  without `ws:`, so Chrome refuses to open one; a session that opens one
+  all the same is closed.
+- **No files** unless `scoped(scope, workspace=...)` gives it a folder:
+  downloads are refused and there is nothing to upload.
+- **The report** lists the requests made and the ones held back (method,
+  host, path, kind, count; never a query string), so a scope that is too
+  narrow can be fixed and approved again.
+
 ## Not done
 
 - **HTTP endpoints** for the live view and input under `agentd serve`
@@ -194,3 +233,7 @@ Chrome, local test sites). They cover:
   input refused outside a hand-off; done with a note; cancelled; typed text
   absent from the logs.
 - **The gate:** it holds for point clicks as for ref clicks.
+
+Scoped sessions are in `test/test_browser_scope.py`: the rules and limits
+offline, and live a page, a fresh frame and a worker each trying a POST
+outside the scope, another host and a WebSocket.

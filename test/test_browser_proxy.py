@@ -66,7 +66,7 @@ def test_policy_proxy():
             asked.clear()
             out = await _raw(port, f"GET http://127.0.0.1:{up}/ HTTP/1.1\r\nHost: 127.0.0.1:{up}\r\n\r\n"
                                    "GET http://evil.example/ HTTP/1.1\r\nHost: evil.example\r\n\r\n".encode())
-            assert asked == ["127.0.0.1"] and out.startswith(b"HTTP/1."), "evil.example was never asked about or reached"
+            assert set(asked) == {"127.0.0.1"} and out.startswith(b"HTTP/1."), "evil.example was never asked about or reached"
             # WebSocket through the proxy (absolute URI with Upgrade): stays open both ways.
             import aiohttp
 

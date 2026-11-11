@@ -657,6 +657,130 @@ def test_gate_logic(tmp_path, unlocked):
                                                                   )._proxy_allows("x.examplemail.com")
 
 
+def test_a_socket_to_a_closed_site_shuts_its_host(tmp_path):
+    """A URL granted on its own opens its host at the proxy; a WebSocket there (no request
+    interception sees one) shuts the host again, until the site itself is granted."""
+    approvals = Approvals(allow_file=tmp_path / "allow.toml")
+    approvals._save("browser_sites", "https://px.examplemail.com/collect")  # that URL, always
+    b = br.Browser(chrome="/bin/true", approvals=approvals, gated=["examplemail.com"])
+    assert b._proxy_allows("px.examplemail.com") and not b._proxy_allows("www.examplemail.com")
+    cut = []
+    b._proxy = type("P", (), {"cut": lambda self, host: cut.append(host) or 1})()
+
+    def created(url):
+        asyncio.run(b._on_websocket({"requestId": "1", "url": url}, None))
+    created("wss://news.example.org/live")
+    assert cut == [] and b._proxy_allows("news.example.org"), "a site that isn't gated: its sockets are its own"
+    created("wss://px.examplemail.com/live")
+    assert cut == ["px.examplemail.com"] and not b._proxy_allows("px.examplemail.com")
+    assert "px.examplemail.com" in b._notes[-1]
+    created("wss://px.examplemail.com/live")
+    assert cut == ["px.examplemail.com"], "once"
+    approvals.decide(b.request_site("examplemail.com", "read mail")["id"], "session")
+    assert b._proxy_allows("px.examplemail.com"), "the site's own grant opens it again"
+    created("wss://www.examplemail.com/live")
+    assert cut == ["px.examplemail.com"] and b._proxy_allows("www.examplemail.com")
+
+
+def test_proxy_cuts_a_hosts_connections():
+    from agentd.devices.browser_proxy import PolicyProxy
+
+    async def main():
+        got = []
+
+        async def upstream(reader, writer):
+            while data := await reader.read(100):
+                got.append(data)
+            writer.close()
+        server = await asyncio.start_server(upstream, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        shut = set()
+        proxy = PolicyProxy(lambda host: host not in shut)
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", await proxy.start())
+            w.write(f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n".encode())
+            assert b"200" in await r.readuntil(b"\r\n\r\n")
+            w.write(b"one")
+            await asyncio.sleep(0.2)
+            shut.add("127.0.0.1")
+            assert proxy.cut("127.0.0.1") == 1 and proxy.cut("127.0.0.1") == 0
+            assert await r.read() == b"", "closed from the proxy's side"
+            await asyncio.sleep(0.2)
+            assert got == [b"one"]
+            r2, w2 = await asyncio.open_connection("127.0.0.1", proxy.port)
+            w2.write(f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n".encode())
+            assert b"403" in await r2.readline()
+            w2.close()
+        finally:
+            await proxy.stop()
+            server.close()
+    asyncio.run(main())
+
+
+@LIVE
+def test_live_socket_to_a_closed_site(tmp_path):
+    """A shop page with a gated site's pixel on it, allowed always as that URL: a WebSocket to
+    the pixel's host gets nothing through, and the host is shut for the session."""
+    async def main():
+        from aiohttp import web
+        state = {"said": []}
+
+        async def shop(request):
+            there = f"localhost:{request.url.port}"
+            return web.Response(content_type="text/html", text=f"""<html><head><title>Shop</title></head><body>cart
+<img src='http://{there}/pixel' width=1 height=1>
+<script>
+function sock(n) {{ try {{ const s = new WebSocket('ws://{there}/ws?n=' + n); s.onopen = () => s.send('said-' + n); }} catch (e) {{}} }}
+if (location.hash == '#sockets') {{
+  setTimeout(() => sock(1), 500); setTimeout(() => sock(2), 1500);
+  setTimeout(() => {{ new Image().src = 'http://{there}/pixel?again=1'; }}, 2200);
+  setTimeout(() => {{ document.title = 'done'; }}, 3000);
+}}</script></body></html>""")
+
+        async def pixel(request):
+            state["pixel"] = state.get("pixel", 0) + 1
+            return web.Response(content_type="image/gif", body=b"GIF89a")
+
+        async def ws(request):
+            w = web.WebSocketResponse()
+            await w.prepare(request)
+            state["ws"] = state.get("ws", 0) + 1
+            async for m in w:
+                state["said"].append(m.data)
+            return w
+        app = web.Application()
+        for path, handler in (("/shop", shop), ("/pixel", pixel), ("/ws", ws)):
+            app.router.add_get(path, handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        approvals = Approvals(allow_file=tmp_path / "allow.toml", hold=0.2)
+        b = br.Browser(workspace=tmp_path, allowed=True, approvals=approvals, gated=["localhost"])
+        try:
+            await b.open(f"http://127.0.0.1:{port}/shop")
+            asked = [a for a in approvals.items.values() if a.kind == "browser_site" and a.status == "pending"]
+            assert [a.details for a in asked] == [{"site": "localhost", "url": f"http://localhost:{port}/pixel"}]
+            approvals.decide(asked[0].id, "always")
+            await b.close()
+            await b.open(f"http://127.0.0.1:{port}/shop#sockets")
+            for _ in range(40):
+                if await b._value("document.title") == "done":
+                    break
+                await asyncio.sleep(0.2)
+            await asyncio.sleep(0.5)
+            print("pixel", state.get("pixel"), "ws", state.get("ws", 0), "said", state["said"])
+            assert "localhost" in b._socket_barred and not b._proxy_allows("localhost")
+            assert state.get("pixel") == 1, "the granted URL loaded, and not again once its host was shut"
+            assert state["said"] == [] and state.get("ws", 0) == 0, "no socket got through"
+            assert any("WebSocket" in n for n in (await b.snapshot()).get("notes", []))
+        finally:
+            await b.close()
+            await runner.cleanup()
+    asyncio.run(main())
+
+
 def test_attempt_cap_bookkeeping(tmp_path):
     approvals = Approvals(allow_file=tmp_path / "allow.toml")
     b = br.Browser(chrome="/bin/true", approvals=approvals, logins={"bank": {"url": "https://bank.example/",
