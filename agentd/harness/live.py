@@ -12,6 +12,8 @@ stream-json``, Codex's ``codex app-server``) works the same way:
   * a turn the agent starts on its own (a background task finished) is an
     **unprompted** turn, handed to ``on_unprompted``;
   * a turn whose reader went away runs to its end;
+  * what the agent runs in the background is a **job** (:meth:`LiveSession.jobs`): its
+    record goes to ``on_background`` when it starts and when it ends;
   * a process idle for ``idle`` seconds, with nothing running, is closed; the
     next turn starts a new one that resumes the session.
 
@@ -95,12 +97,14 @@ class LiveSession:
     def __init__(self, executor, argv: list[str], *, cwd: str, env: dict[str, str], model: str | None = None,
                  idle: float = 600.0, on_unprompted: Callable[[LiveTurn], Any] | None = None,
                  on_session: Callable[["LiveSession"], Any] | None = None,
-                 on_exit: Callable[["LiveSession"], Any] | None = None):
+                 on_exit: Callable[["LiveSession"], Any] | None = None,
+                 on_background: Callable[["LiveSession"], Any] | None = None):
         self.executor = executor
         self.argv, self.cwd, self.env = argv, cwd, env
         self.model = model
         self.idle = idle
         self.on_unprompted, self.on_session, self.on_exit = on_unprompted, on_session, on_exit
+        self.on_background = on_background
         self.session_id: str | None = None
         self.alive = False
         self._stream = None
@@ -135,6 +139,25 @@ class LiveSession:
     def busy(self) -> bool:
         """A turn is running or waiting."""
         return self._current is not None or bool(self._turns)
+
+    def jobs(self) -> list[dict]:
+        """What the agent runs in the background, oldest first: the running jobs and the
+        last that ended. Each: ``id``, ``type`` ("shell", "agent", ...), ``description``,
+        ``status`` ("running", "completed", "failed", "stopped", or "ended" when the agent
+        didn't say how), ``started`` and ``ended`` (epoch seconds), ``summary``."""
+        return []
+
+    async def job_output(self, job_id: str) -> dict | None:
+        """The end of a job's output (``output``, ``total_bytes``, ``truncated``), or None
+        if it has none to read (not a command, unknown, the process is gone)."""
+        return None
+
+    def _jobs_changed(self) -> None:
+        if self.on_background is not None:
+            try:
+                self.on_background(self)
+            except Exception:  # noqa: BLE001
+                logger.exception("on_background failed")
 
     async def send(self, prompt: str | list) -> LiveTurn:
         """Send a user message; its turn's events follow (folded into the running turn, if any)."""
@@ -309,7 +332,8 @@ class LiveSession:
 
 class LiveHarness:
     """A harness that keeps a :class:`LiveSession` per conversation. Its dataclass
-    declares ``executor``, ``idle_minutes``, ``on_unprompted`` and the private
+    declares ``executor``, ``idle_minutes``, ``on_unprompted``, optionally ``on_background``
+    (called with a session's id and its :meth:`LiveSession.jobs` when they change) and the private
     ``_live`` (native session id -> session), ``_unprompted``, ``_caller_loop``;
     it implements :meth:`_new_session`."""
 
@@ -347,7 +371,7 @@ class LiveHarness:
 
     def _callbacks(self) -> dict[str, Any]:
         return {"idle": self.idle_minutes * 60, "on_unprompted": self._deliver, "on_session": self._register,
-                "on_exit": self._forget}
+                "on_exit": self._forget, "on_background": self._background_changed}
 
     def _register(self, proc: LiveSession) -> None:
         self._live[proc.session_id] = proc
@@ -372,6 +396,38 @@ class LiveHarness:
         else:
             deliver()
         asyncio.ensure_future(self._sync_after(turn))
+
+    def _background_changed(self, proc: LiveSession) -> None:
+        """(On the executor's loop.) Hand a session's jobs to ``on_background`` on the caller's loop."""
+        callback = getattr(self, "on_background", None)
+        if callback is None:
+            return
+        session_id, jobs = proc.session_id, proc.jobs()
+
+        def deliver():
+            result = callback(session_id, jobs)
+            if asyncio.iscoroutine(result):
+                asyncio.ensure_future(result)
+
+        loop = self._caller_loop
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(deliver)
+        else:
+            deliver()
+
+    def background(self, session_id: str | None = None) -> list[dict]:
+        """The jobs (:meth:`LiveSession.jobs`, each with its ``session_id``) of ``session_id``'s
+        live session (default: every one of this harness's)."""
+        procs = [self._live[session_id]] if session_id in self._live else [] if session_id else \
+            list(dict.fromkeys(self._live.values()))
+        return [{**job, "session_id": p.session_id} for p in procs for job in p.jobs()]
+
+    async def background_output(self, job_id: str, session_id: str | None = None) -> dict | None:
+        """The end of job ``job_id``'s output (:meth:`LiveSession.job_output`), or None."""
+        for proc in dict.fromkeys(self._live.values()):
+            if session_id in (None, proc.session_id) and any(j["id"] == job_id for j in proc.jobs()):
+                return await proc.job_output(job_id)
+        return None
 
     async def _sync_after(self, turn: LiveTurn) -> None:
         """Keep the host's transcript copy current after an unprompted turn."""

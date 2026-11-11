@@ -69,17 +69,27 @@ def test_turns_share_one_process_with_the_sandbox_env(live_executor):
 def test_unprompted_turn_after_a_background_task(live_executor):
     async def test(harness, cwd):
         got: list[LiveTurn] = []
+        jobs: list = []
         harness.on_unprompted = got.append
+        harness.on_background = lambda sid, js: jobs.append((sid, [(j["id"], j["status"]) for j in js]))
         events = await _turn(harness, cwd, BACKGROUND.format(secs=10))
         sid = events[-1].session_id
         assert events[-1].kind == "result" and not events[-1].is_error
         proc = harness._live[sid]
         assert proc.background, "background_tasks_changed lists the running task"
+        (job,) = harness.background(sid)
+        assert (job["type"], job["status"]) == ("shell", "running") and "FALCON-9" in job["description"]
+        assert jobs[-1] == (sid, [(job["id"], "running")]), "on_background, on the caller's loop"
+        assert (await harness.background_output(job["id"]))["output"] == "", "nothing printed yet"
         turn = await _first(got)
         unprompted = [e async for e in turn.events()]
         assert unprompted[0].kind == "task" and unprompted[0].data["status"] == "completed"
         assert "FALCON-9" in _texts(unprompted)
         assert unprompted[-1].kind == "result" and turn.session_id == sid
+        (job,) = harness.background(sid)
+        assert job["status"] == "completed" and "exit code 0" in job["summary"] and job["ended"]
+        assert jobs[-1] == (sid, [(job["id"], "completed")])
+        assert "FALCON-9" in (await harness.background_output(job["id"]))["output"], "readable once it's over"
         assert not proc.background and not turn.prompted
         # The conversation goes on in the same process.
         after = await _turn(harness, cwd, "What did the background job print? Just that.", resume=sid)

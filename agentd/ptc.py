@@ -2688,6 +2688,7 @@ def patch_openai_with_ptc(
     harness: str = "ptc",
     harness_options: dict[str, dict] | None = None,
     on_unprompted=None,
+    on_background=None,
 ):
     """
     Patch OpenAI client to use programmatic tool calling.
@@ -2725,6 +2726,8 @@ def patch_openai_with_ptc(
             response continues the conversation (``agentd.unprompted`` is
             true). It may return a coroutine (scheduled). Without it, they
             queue on the harness (``.unprompted``).
+        on_background: Called with a session's id and its background jobs
+            (as ``agentd.background``) when one starts or ends (Claude Code).
 
     Returns:
         Patched client
@@ -2744,6 +2747,7 @@ def patch_openai_with_ptc(
     client._harness = harness
     client._harness_options = dict(harness_options or {})
     client._on_unprompted = on_unprompted
+    client._on_background = on_background
     client._agentd_executor = executor  # for agentd.available(client)
     client._agentd_cwd = cwd_path  # where its harness sessions are filed (agentd.fork_conversation)
     for name in client._harness_options:

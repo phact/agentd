@@ -84,7 +84,7 @@ def _copy_if_newer(src: Path, dst: Path) -> bool:
         if d.st_mtime_ns > s.st_mtime_ns:
             return False  # destination changed more recently; leave it
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f".{dst.name}.agentd-tmp")
+    tmp = dst.with_name(f".{dst.name}.{os.urandom(4).hex()}.agentd-tmp")  # its own: two turns may sync at once
     shutil.copy2(src, tmp)
     os.replace(tmp, dst)
     return True

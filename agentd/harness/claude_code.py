@@ -44,6 +44,9 @@ class ClaudeCodeHarness(LiveHarness):
     # of the latest turn (agentd's executor loop if that one is gone); it may return a
     # coroutine. Without one they go to .unprompted (an asyncio.Queue on that loop).
     on_unprompted: Callable[[LiveTurn], Any] | None = None
+    # Called with a session's id and its background jobs (ClaudeProcess.jobs) when one
+    # starts or ends, on the same loop; it may return a coroutine.
+    on_background: Callable[[str | None, list[dict]], Any] | None = None
     name = "claude-code"
     _live: dict[str, ClaudeProcess] = field(default_factory=dict, init=False, repr=False)
     _unprompted: asyncio.Queue | None = field(default=None, init=False, repr=False)

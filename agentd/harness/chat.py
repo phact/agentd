@@ -279,6 +279,9 @@ def _state(client_obj: Any, executor: Any, harness_name: str):
         callback = getattr(client_obj, "_on_unprompted", None)
         if callback is not None and getattr(harness, "on_unprompted", False) is None:
             harness.on_unprompted = _unprompted_to(client_obj, harness_name, callback)
+        callback = getattr(client_obj, "_on_background", None)
+        if callback is not None and getattr(harness, "on_background", False) is None:
+            harness.on_background = callback
         client_obj._harness_objs[harness_name] = harness
     return client_obj._harness_objs[harness_name], client_obj._harness_conversations
 
@@ -297,6 +300,35 @@ async def interrupt(client_obj: Any, session_id: str | None = None) -> bool:
     runs = getattr(client_obj, "__dict__", {}).get("_ptc_runs") or {}
     ptc = [run.interrupt() for key, run in list(runs.items()) if session_id in (None, key)]
     return any(s is True for s in [*stopped, *ptc])
+
+
+def background(client_obj: Any, session_id: str | None = None) -> list[dict]:
+    """What a patched client's live sessions (``session_id``'s, else every one it holds) run
+    in the background, and the last that ended: each ``id``, ``type`` ("shell", "agent"),
+    ``description``, ``status`` ("running", "completed", "failed", "stopped", "ended"),
+    ``started``, ``ended``, ``summary``, ``session_id``. (``on_background`` says when it changes.)"""
+    harnesses = (getattr(client_obj, "_harness_objs", None) or {}).values()
+    return [job for h in harnesses if hasattr(h, "background") for job in h.background(session_id)]
+
+
+async def background_output(client_obj: Any, job_id: str, session_id: str | None = None) -> dict | None:
+    """The end of a background command's output (``output``: at most its last 8 KiB,
+    ``total_bytes``, ``truncated``) while it runs and after; None for a job that isn't a
+    command, or isn't this client's any more."""
+    for h in (getattr(client_obj, "_harness_objs", None) or {}).values():
+        if hasattr(h, "background_output") and (out := await h.background_output(job_id, session_id)) is not None:
+            return out
+    return None
+
+
+async def start_tools(client_obj: Any) -> None:
+    """Start a patched client's tool bridge without a turn, so what runs in its sandbox on
+    its own (a served app's server) can call the host tools before anyone asks the agent
+    anything. A turn starts it otherwise; it's kept, so once is enough."""
+    if "bridge" in client_obj._bridge_cache:
+        return
+    await _prepare_skills(client_obj._agentd_executor, client_obj._agentd_cwd, None,
+                          client_obj._mcp_server_cache, client_obj._bridge_cache, client_obj._skills_dir)
 
 
 def _unprompted_to(client_obj: Any, harness_name: str, callback):
