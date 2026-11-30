@@ -203,6 +203,9 @@ session.scope_report()
   host, path, kind, count; never a query string), so a scope that is too
   narrow can be fixed and approved again.
 
+A script run on such a session, as a skill with its own sandbox:
+[device-skills.md](device-skills.md).
+
 ## Not done
 
 - **HTTP endpoints** for the live view and input under `agentd serve`

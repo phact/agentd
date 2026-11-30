@@ -169,9 +169,11 @@ this agent session:
   - **username:** an input in the **same `<form>`** as that password box (or the
     same container if there's no form), preferring `autocomplete="username"` or
     `"email"`, then `type=email`, then a `user`/`email`/`login` name or id.
-  - **two-step (username first):** fill the username only if the field says so
-    explicitly (`autocomplete="username"`/`"email"` or `type=email`) and the page
-    has no other text inputs.
+  - **two-step (username first):** fill the username only if the page has no
+    other text inputs and the field says what it takes: `autocomplete="username"`/
+    `"email"`, `type=email`, `inputmode=email`, or a `user`/`email`/`login` name
+    or id (Amazon's is a text box named `email` with `autocomplete="webauthn"`).
+    The result says to press the form's button and fill again on the password page.
   - **TOTP:** `autocomplete="one-time-code"`, or a lone short numeric input right
     after a login step.
   - anything ambiguous: refuse and say why (the human can log in by hand in the

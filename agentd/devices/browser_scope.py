@@ -110,6 +110,15 @@ class Scope:
         return {"allow": [r.to_dict() for r in self.rules],
                 **{k: v for k in ("login", "pages", "minutes") if (v := getattr(self, k)) is not None}}
 
+    def describe(self) -> list[str]:
+        """What it allows, a line each, for the human approving it."""
+        limits = [f"{self.pages} pages"] * (self.pages is not None) + \
+                 [f"{self.minutes:g} min"] * (self.minutes is not None)
+        return [*(f"the browser: {', '.join(r.methods)} {', '.join(r.paths)} on {r.to_dict()['host']}"
+                  for r in self.rules),
+                *([f"sign in with the saved login for {self.login}"] if self.login else []),
+                *([f"at most {', '.join(limits)}"] if limits else [])]
+
     def allows(self, method: str, url: str) -> bool:
         parts = urlsplit(url)
         try:

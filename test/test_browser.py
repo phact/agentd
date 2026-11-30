@@ -166,6 +166,17 @@ async def _site(state):
         state["step_user"] = (await request.post()).get("user")
         raise web.HTTPFound("/step2")
 
+    async def step1_plain(request):
+        # Amazon's: a text box that only its name gives away, and a password box nobody sees.
+        return web.Response(content_type="text/html", text=page.format(t="Sign in or create account", b=(
+            "<form method='post' action='/step1'><input name='user' id='ap_email_login' type='text' "
+            "autocomplete='webauthn' inputmode='email' aria-label='Enter mobile number or email'>"
+            "<input name='password' type='password' style='display:none'><button>Continue</button></form>")))
+
+    async def search_only(request):
+        return web.Response(content_type="text/html", text=page.format(t="Search", b=(
+            "<form action='/home'><input name='q' type='text' aria-label='Search'><button>Go</button></form>")))
+
     async def step2(request):
         return web.Response(content_type="text/html", text=page.format(t="Password", b=(
             "<form method='post' action='/step2'><input name='pw' type='password'><button>Sign in</button></form>")))
@@ -211,6 +222,8 @@ async def _site(state):
     app.router.add_get("/signup", signup)
     app.router.add_get("/step1", step1)
     app.router.add_post("/step1", step1_post)
+    app.router.add_get("/step1-plain", step1_plain)
+    app.router.add_get("/search", search_only)
     app.router.add_get("/step2", step2)
     app.router.add_post("/step2", step2_post)
     app.router.add_get("/whoami", whoami)
@@ -331,6 +344,16 @@ def test_live_fill_picks_fields_by_structure(tmp_path):
             assert r["filled"] == ["password"]
             await b.click(_ref(r, "Sign in"))
             assert state["step_pw"] == "s3cret-pass-1234"
+            # The same, where only the box's name says it takes an email (Amazon); never a search box.
+            state.clear()
+            await b.open(f"http://localhost:{port}/step1-plain")
+            r = await b.fill_login("local")
+            assert r["filled"] == ["username"] and "again on the password page" in r["next"]
+            page = await b.click(_ref(r, "Continue"))
+            assert state["step_user"] == "alice@example.com" and page["title"] == "Password"
+            await b.open(f"http://localhost:{port}/search")
+            with pytest.raises(br.BrowserAccessError, match="no unambiguous login fields"):
+                await b.fill_login("local")
             # A box that can't take the whole password: the fill fails before anything is submitted.
             await b.open(f"http://localhost:{port}/login-short")
             with pytest.raises(br.BrowserAccessError, match="took focus"):

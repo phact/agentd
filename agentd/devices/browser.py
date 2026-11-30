@@ -470,8 +470,9 @@ _LOGIN_FIELDS_JS = r"""
   if (otp.length === 1) return {step: 'totp', totp: otp[0]};
   const numeric = e => e.inputMode === 'numeric' || ['tel', 'number'].includes(e.type) || /code|otp|token|2fa|mfa/.test(named(e));
   if (texty.length === 1 && numeric(texty[0]) && !(texty[0].maxLength > 10)) return {step: 'totp-lone', totp: texty[0]};
-  const explicit = texty.filter(e => /username|email/.test(ac(e)) || e.type === 'email');
-  if (explicit.length === 1 && texty.length === 1) return {step: 'username', username: explicit[0]};
+  // The account name first, the password on the next page: the page's one box, when it says it
+  // takes one (Amazon's is a text box named "email", autocomplete=webauthn, inputmode=email).
+  if (texty.length === 1 && (rank(texty[0]) < 9 || texty[0].inputMode === 'email')) return {step: 'username', username: texty[0]};
   if (!inputs.length) return {error: 'nothing to fill on this page'};
   return {error: 'no unambiguous login fields (fill it by hand in the browser window, or navigate to the login form)'};
 })()
@@ -2635,8 +2636,9 @@ class Browser:
                 await self._fill_field(plan, "username", host_secrets.secret(conf["username"], **kw))
                 filled.append("username")
         page = await self._snapshot()
-        return {"filled": filled, "next": "click the form's sign-in button once (never retry a failed login)",
-                **page}
+        then = ("click the form's button (Continue, Next), then call browser_fill_login again on the password page"
+                if filled == ["username"] else "click the form's sign-in button once (never retry a failed login)")
+        return {"filled": filled, "next": then, **page}
 
 
 # --------------------------------------------------------------------------- #
@@ -2910,7 +2912,7 @@ async def browser_screenshot(scale: float = 1.0, region: list[int] | None = None
 
 
 async def browser_fill_login(site: str) -> dict:
-    """Fill the login form on the current page with credentials the human stored (you never see them, and you don't pick the fields). Navigate to the form first; afterwards click its sign-in button once. Never retry a failed login. Needs request_login(site) approved.
+    """Fill the login form on the current page with credentials the human stored (you never see them, and you don't pick the fields). Navigate to the form first; afterwards click its sign-in button once. A form that asks for the email or username alone first: it fills that, you click Continue, and you call this again on the password page (and once more on a code page). Never retry a failed login. Needs request_login(site) approved.
 
     site: a configured site name
     """
