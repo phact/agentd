@@ -17,7 +17,7 @@
 ```
 
 With Docker Sandboxes: ``"sandbox": {"backend": "sbx", "profile": "internal-only",
-"template": "agentd-agents:0.13.0"}`` (``profile``: an sbx governance profile,
+"template": "agentd-agents:0.14.0"}`` (``profile``: an sbx governance profile,
 omitted where there are none; ``template``: default, the one ``agentd-sandbox
 sbx setup`` built). ``"max_lifetime": 172800`` stops every sandbox 48 hours
 after it booted (default: no limit).
