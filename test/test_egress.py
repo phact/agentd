@@ -19,7 +19,7 @@ import pytest
 from agentd.egress import policy as pol
 from agentd.egress import proxy as px
 from agentd.egress.ca import SessionCA
-from agentd.egress.policy import Allow, Policy, SecretRule
+from agentd.egress.policy import Allow, Policy, Route, SecretRule, SiteLogin
 from agentd.egress.proxy import EgressProxy, Refused, Scrubber
 
 REAL = "tok_REALSECRETxyz1234567890abcdef"
@@ -256,6 +256,318 @@ def test_proxy_scrubs_chunked_split_secrets(monkeypatch, tmp_path):
             await runner.cleanup()
 
     asyncio.run(main())
+
+
+# --------------------------------------------------------------------------- #
+# Site logins
+# --------------------------------------------------------------------------- #
+
+def test_site_login_from_a_browser_login():
+    login = {"url": "https://10.0.2.58:8971/login", "username": "NVR_USER", "password": "NVR_PASS",
+             "api": {"login": "/api/login", "json": {"user": "username", "password": "password"},
+                     "cookie": "nvr_token", "methods": ["get"], "fingerprint": "SHA256:" + "AB" * 32}}
+    site = SiteLogin.from_login(login)
+    assert (site.host, site.port, site.site, site.path) == ("10.0.2.58", 8971, "10.0.2.58:8971", "/api/login")
+    assert site.fields == (("user", "NVR_USER"), ("password", "NVR_PASS")) and site.username == "NVR_USER"
+    assert site.secrets == ("NVR_USER", "NVR_PASS") and site.cookies == ("nvr_token",)
+    assert site.fingerprint == "ab" * 32 and site.methods == ("GET",)
+    assert site.matches("GET", "/api/config?x=1") and not site.matches("POST", "/api/config")
+    assert json.loads(site.body({"NVR_USER": "admin", "NVR_PASS": "pw"})[0]) == {"user": "admin", "password": "pw"}
+    assert SiteLogin.from_login({"url": "https://example.com/", "password": "P"}) is None
+    for bad in ({"login": "/l", "json": {"user": "email"}},            # not one of the login's secrets
+                {"login": "/l", "json": {"code": "totp"}},              # the login has no totp
+                {"login": "l", "json": {"user": "username"}},           # not a path
+                {"login": "/l"},                                        # nothing to send
+                {"login": "/l", "json": {"user": "username"}, "fingerprint": "abc"},
+                {"login": "/l", "json": {"user": "username"}, "nope": 1}):
+        with pytest.raises(ValueError):
+            SiteLogin.from_login({**login, "api": bad})
+    with pytest.raises(ValueError):
+        SiteLogin.from_login({**login, "url": "http://10.0.2.58:5000/"})
+
+    policy = Policy(logins=lambda: [site])
+    assert policy.connect(None, "10.0.2.58", 8971) == "intercept"
+    assert policy.connect(None, "10.0.2.58", 443) == "deny" and policy.connect(None, "10.0.2.59", 8971) == "deny"
+
+
+async def _nvr(seen: list, password: str):
+    """A local HTTPS server with a self-signed certificate that signs in with a JSON POST and a cookie."""
+    from aiohttp import web
+
+    state = {"session": 0, "logins": 0}
+
+    async def login(request):
+        body = await request.json()
+        state["logins"] += 1
+        seen.append({"path": request.path, "csrf": request.headers.get("x-csrf-token")})
+        if body != {"user": "admin", "password": password}:
+            return web.json_response({"message": "Login failed"}, status=401)
+        state["session"] += 1
+        resp = web.json_response({"ok": True})
+        resp.set_cookie("nvr_token", f"jwt-{state['session']}-{'x' * 30}", httponly=True, max_age=3600)
+        resp.set_cookie("theme", "dark")
+        return resp
+
+    async def api(request):
+        token = request.cookies.get("nvr_token")
+        seen.append({"path": request.path, "method": request.method, "cookie": request.headers.get("cookie")})
+        if token != f"jwt-{state['session']}-{'x' * 30}" or request.method != "GET":
+            return web.json_response({"message": "Unauthorized"}, status=401)
+        resp = web.json_response({"user": "admin", "your_token": token, "password_hint": password})
+        if request.path == "/api/refresh":  # the site renews the session on its own
+            state["session"] += 1
+            resp.set_cookie("nvr_token", f"jwt-{state['session']}-{'x' * 30}", httponly=True, max_age=3600)
+            resp.set_cookie("seen_tour", "1")
+        return resp
+
+    app = web.Application()
+    app.router.add_post("/api/login", login)
+    app.router.add_route("*", "/{tail:.*}", api)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0,
+                       ssl_context=SessionCA("its own CA").server_context("nvr.internal", ("http/1.1",)))
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    der = ssl.PEM_cert_to_DER_cert(await asyncio.to_thread(ssl.get_server_certificate, ("127.0.0.1", port)))
+    import hashlib
+    return runner, port, hashlib.sha256(der).hexdigest(), state
+
+
+async def _by_address(sock: Path, ca_pem: bytes, port: int):
+    """A guest connecting to an IP address (no name): what agentd-net sends then."""
+    reader, writer = await asyncio.open_unix_connection(str(sock))
+    writer.write(json.dumps({"v": 1, "src": "10.211.0.2:1", "dst": "127.0.0.1", "port": port}).encode() + b"\n")
+    if await reader.read(1) != b"\x01":
+        writer.close()
+        return None
+    ctx = ssl.create_default_context(cadata=ca_pem.decode())  # the session CA names the address
+    protocol = writer.transport.get_protocol()
+    transport = await asyncio.get_running_loop().start_tls(writer.transport, protocol, ctx,
+                                                           server_hostname="127.0.0.1")
+    tls_writer = asyncio.StreamWriter(transport, protocol, reader, asyncio.get_running_loop())
+    tls_writer._plain = writer
+    if hasattr(protocol, "_replace_writer"):
+        protocol._replace_writer(tls_writer)
+    return reader, tls_writer
+
+
+def _nvr_login(port: int, fingerprint: str, **kw) -> SiteLogin:
+    return SiteLogin(host="127.0.0.1", port=port, path="/api/login",
+                     fields=(("user", "NVR_USER"), ("password", "NVR_PASS")), username="NVR_USER",
+                     headers=(("x-csrf-token", "1"),), cookies=("nvr_token",), methods=("GET",),
+                     fingerprint=fingerprint, **kw)
+
+
+def test_proxy_signs_in_to_a_site(monkeypatch, tmp_path):
+    """The proxy signs in on the host; the sandbox's GETs go with the session, and it sees
+    neither the password nor the cookie."""
+    from agentd.fnox import SecretMissing
+    PASSWORD = "hunter2-very-secret"
+
+    async def main():
+        seen = []
+        runner, port, fingerprint, state = await _nvr(seen, PASSWORD)
+        monkeypatch.setattr(px, "_LOCAL_UPSTREAMS", True)
+        sock = Path(tempfile.mkdtemp(dir="/tmp", prefix="eg-")) / "streams.sock"
+        ca = SessionCA()
+        vault = {"NVR_USER": "admin", "NVR_PASS": PASSWORD}
+        locked, asked = {"NVR_USER", "NVR_PASS"}, []
+
+        async def load(name):
+            if name in locked:
+                raise SecretMissing(name)
+            proxy.add_secret(name, vault[name])
+
+        async def ask(kind, **details):
+            asked.append((kind, details))
+            locked.clear()  # the human unlocked the vault
+            return True, "apr_1", "once"
+
+        proxy = EgressProxy(sock, Policy(logins=[_nvr_login(port, fingerprint)]), secrets={}, placeholders={},
+                            ca=ca, audit_path=tmp_path / "audit.jsonl", session="t", ask=ask, load=load)
+        await proxy.start()
+        try:
+            reader, writer = await _by_address(sock, ca.pem, port)
+            head, body = await _request(reader, writer, "GET", "/api/config", b"Cookie: mine=1; nvr_token=forged\r\n")
+            assert b"200" in head.split(b"\r\n")[0], head
+            assert asked == [("unlock", {"secrets": ["NVR_USER", "NVR_PASS"], "host": f"127.0.0.1:{port}"})]
+            assert seen[0] == {"path": "/api/login", "csrf": "1"} and state["logins"] == 1
+            token = f"jwt-1-{'x' * 30}"
+            assert seen[-1]["cookie"] == f"mine=1; nvr_token={token}", "its own cookies, ours instead of its forgery"
+            answer = json.loads(body)
+            assert answer["user"] == "admin", "a username isn't scrubbed"
+            assert token.encode() not in head + body and PASSWORD.encode() not in head + body
+            assert answer["your_token"] == "*" * len(token) and answer["password_hint"] == "*" * len(PASSWORD)
+
+            # the same session again (no second login); the site renews it: kept on the host, not passed on
+            head, body = await _request(reader, writer, "GET", "/api/refresh")
+            assert state["logins"] == 1 and b"200" in head.split(b"\r\n")[0]
+            assert b"nvr_token" not in head and b"seen_tour=1" in head, "only the session's cookie is held back"
+            head, body = await _request(reader, writer, "GET", "/api/config")
+            assert seen[-1]["cookie"] == f"nvr_token=jwt-2-{'x' * 30}" and b"200" in head.split(b"\r\n")[0]
+
+            # a request the login doesn't cover goes as the sandbox sent it
+            head, body = await _request(reader, writer, "POST", "/api/config", b"Cookie: mine=1\r\n", b"{}")
+            assert b"401" in head.split(b"\r\n")[0] and seen[-1]["cookie"] == "mine=1"
+
+            # the site ended the session: that request gets its 401, the next one signs in again
+            state["session"] += 10
+            head, body = await _request(reader, writer, "GET", "/api/config")
+            assert b"401" in head.split(b"\r\n")[0] and state["logins"] == 1
+            head, body = await _request(reader, writer, "GET", "/api/config")
+            assert b"200" in head.split(b"\r\n")[0] and state["logins"] == 2
+            writer.close()
+
+            audit = [json.loads(l) for l in (tmp_path / "audit.jsonl").read_text().splitlines()]
+            assert [a["status"] for a in audit if a["event"] == "login"] == [200, 200]
+            assert any(a["event"] == "request" and a.get("login") == f"127.0.0.1:{port}" for a in audit)
+            assert not any(a.get("login") for a in audit if a["event"] == "request" and a["method"] == "POST")
+            assert all(PASSWORD not in json.dumps(a) and "jwt-" not in json.dumps(a) for a in audit)
+        finally:
+            await proxy.stop()
+            await runner.cleanup()
+
+    asyncio.run(main())
+
+
+def test_site_login_refused_or_wrong_certificate(monkeypatch, tmp_path):
+    async def main():
+        seen = []
+        runner, port, fingerprint, state = await _nvr(seen, "the-real-one")
+        monkeypatch.setattr(px, "_LOCAL_UPSTREAMS", True)
+        sock = Path(tempfile.mkdtemp(dir="/tmp", prefix="eg-")) / "streams.sock"
+        ca = SessionCA()
+        try:
+            # a wrong saved password: a 403 saying so, and the site isn't asked again right away
+            proxy = EgressProxy(sock, Policy(logins=[_nvr_login(port, fingerprint)]),
+                                secrets={"NVR_USER": "admin", "NVR_PASS": "an-old-one"}, placeholders={}, ca=ca,
+                                audit_path=tmp_path / "audit.jsonl", session="t")
+            await proxy.start()
+            for _ in range(2):
+                reader, writer = await _by_address(sock, ca.pem, port)
+                head, body = await _request(reader, writer, "GET", "/api/config")
+                err = json.loads(body)["error"]
+                assert b"403" in head.split(b"\r\n")[0] and "refused the saved login (HTTP 401)" in err["message"]
+                assert err["login"] == f"127.0.0.1:{port}" and "an-old-one" not in body.decode()
+                writer.close()
+            assert state["logins"] == 1 and not [s for s in seen if s["path"] != "/api/login"]
+            await proxy.stop()
+
+            # not the certificate the login names: nothing is sent there, not even the request
+            proxy = EgressProxy(sock, Policy(logins=[_nvr_login(port, "0" * 64)]),
+                                secrets={"NVR_USER": "admin", "NVR_PASS": "the-real-one"}, placeholders={}, ca=ca,
+                                audit_path=tmp_path / "audit.jsonl", session="t")
+            await proxy.start()
+            assert await _by_address(sock, ca.pem, port) is None
+            assert state["logins"] == 1
+            audit = [json.loads(l) for l in (tmp_path / "audit.jsonl").read_text().splitlines()]
+            assert "certificate" in next(a for a in audit if a["event"] == "upstream_failed")["error"]
+            await proxy.stop()
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(main())
+
+
+def test_routes():
+    r = Route.parse("https://10.0.2.58:8971/api/amcrest/*", ["get"], fingerprint="AB" * 32)
+    assert (r.host, r.port, r.tls, r.methods, r.fingerprint) == ("10.0.2.58", 8971, True, ("GET",), "ab" * 32)
+    assert r.matches("GET", "/api/amcrest/latest.jpg?h=480") and not r.matches("POST", "/api/amcrest/latest.jpg")
+    for bad in ("/api/amcrest/x/y", "/api/config", "/api/amcrest/../config", "/api/amcrest/%2e%2e",
+                "http://evil/api/amcrest/x", "/api/amcrest/.."):
+        assert not r.matches("GET", bad), bad
+    assert Route.parse("http://vm.lan/api/**").port == 80 and Route.parse("http://vm.lan/api/**").matches("GET", "/api/v1/q")
+    assert r.describe() == "GET https://10.0.2.58:8971/api/amcrest/* (certificate abababababab)"
+    for url, kw in (("ftp://x/", {}), ("https://x", {}), ("https://x/a/../b", {}), ("https://x/", {"methods": ["BREW"]}),
+                    ("https://x/", {"fingerprint": "12"}), ("http://x/", {"fingerprint": "ab" * 32})):
+        with pytest.raises(ValueError):
+            Route.parse(url, **kw)
+    policy = Policy(routes=[r], allows=[Allow.parse("10.0.2.58:8971")])
+    assert policy.connect(None, "10.0.2.58", 8971) == "intercept", "a route is read, even where a host is allowed"
+    assert policy.connect(None, "10.0.2.58", 443) == "deny"
+
+
+def test_proxy_lets_a_route_through_request_by_request(monkeypatch, tmp_path):
+    """A server with routes: only their requests reach it (a self-signed one, by its certificate;
+    plain HTTP too), the rest get a 403 from the proxy."""
+    from aiohttp import web
+
+    async def main():
+        seen = []
+        runner, port, fingerprint, state = await _nvr(seen, "pw")
+
+        async def plain_api(request):
+            seen.append({"plain": request.path, "method": request.method})
+            return web.json_response({"ok": True})
+        app = web.Application()
+        app.router.add_route("*", "/{tail:.*}", plain_api)
+        plain = web.AppRunner(app)
+        await plain.setup()
+        site = web.TCPSite(plain, "127.0.0.1", 0)
+        await site.start()
+        plain_port = site._server.sockets[0].getsockname()[1]
+        monkeypatch.setattr(px, "_LOCAL_UPSTREAMS", True)
+        sock = Path(tempfile.mkdtemp(dir="/tmp", prefix="eg-")) / "streams.sock"
+        ca = SessionCA()
+        routes = [Route.parse(f"https://127.0.0.1:{port}/api/amcrest/*", fingerprint=fingerprint),
+                  Route.parse(f"http://127.0.0.1:{plain_port}/api/v1/**", ["GET", "POST"])]
+        proxy = EgressProxy(sock, Policy(routes=routes), secrets={}, placeholders={}, ca=ca,
+                            audit_path=tmp_path / "audit.jsonl", session="t")
+        await proxy.start()
+        try:
+            reader, writer = await _by_address(sock, ca.pem, port)
+            head, _ = await _request(reader, writer, "GET", "/api/amcrest/latest.jpg?h=480")
+            assert b"401" in head.split(b"\r\n")[0] and seen[-1]["path"] == "/api/amcrest/latest.jpg"  # it got there
+            for method, path in (("GET", "/api/config"), ("POST", "/api/amcrest/x"), ("GET", "/api/amcrest/../config"),
+                                 ("GET", "/api/amcrest/%2e%2e/config")):
+                head, body = await _request(reader, writer, method, path)
+                assert b"403" in head.split(b"\r\n")[0] and json.loads(body)["error"]["type"] == "agentd_egress"
+                reader, writer = await _by_address(sock, ca.pem, port)   # a refusal closes the connection
+            assert [x["path"] for x in seen] == ["/api/amcrest/latest.jpg"]
+            writer.close()
+
+            reader, writer = await asyncio.open_unix_connection(str(sock))  # plain HTTP, by address
+            writer.write(json.dumps({"v": 1, "src": "10.211.0.2:1", "dst": "127.0.0.1", "port": plain_port}).encode() + b"\n")
+            assert await reader.read(1) == b"\x01"
+            head, _ = await _request(reader, writer, "POST", "/api/v1/import", body=b"x 1")
+            assert b"200" in head.split(b"\r\n")[0] and seen[-1] == {"plain": "/api/v1/import", "method": "POST"}
+            head, _ = await _request(reader, writer, "DELETE", "/api/v1/admin")
+            assert b"403" in head.split(b"\r\n")[0] and len(seen) == 2
+            writer.close()
+            await proxy.stop()
+
+            # not the certificate the route names: nothing goes there
+            proxy = EgressProxy(sock, Policy(routes=[Route.parse(f"https://127.0.0.1:{port}/**", fingerprint="0" * 64)]),
+                                secrets={}, placeholders={}, ca=ca, audit_path=tmp_path / "audit2.jsonl", session="t")
+            await proxy.start()
+            assert await _by_address(sock, ca.pem, port) is None
+            audit = [json.loads(l) for l in (tmp_path / "audit2.jsonl").read_text().splitlines()]
+            assert fingerprint in next(a for a in audit if a["event"] == "upstream_failed")["error"]
+        finally:
+            await proxy.stop()
+            await runner.cleanup()
+            await plain.cleanup()
+
+    asyncio.run(main())
+
+
+def test_ca_outlives_its_certificates():
+    """A sandbox that runs for weeks: its CA is still good, and a site gets a new certificate
+    before the one it has runs out."""
+    import datetime
+
+    ca = SessionCA()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    assert ca.cert.not_valid_after_utc > now + datetime.timedelta(days=365)
+    key = ("10.0.2.58", ("http/1.1",))
+    first = ca.server_context(*key)
+    assert ca.server_context(*key) is first
+    renew = ca._contexts[key][1]
+    assert now + datetime.timedelta(hours=23) < renew < now + datetime.timedelta(hours=25), "at half its two days"
+    ca._contexts[key] = (first, now - datetime.timedelta(seconds=1))  # a day later
+    again = ca.server_context(*key)
+    assert again is not first and ca.server_context(*key) is again
 
 
 def test_ca_contexts():

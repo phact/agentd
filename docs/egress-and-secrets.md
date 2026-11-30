@@ -22,6 +22,26 @@ executor = KrunExecutor(egress=Egress(
 - **Everything goes through agentd.** `agentd-net` (Rust, `agentd/sandbox/net`) is the sandbox's network card: a user-space TCP/IP stack on the host that answers DNS with stand-in addresses (so every connection is known by name) and hands each connection to agentd's egress proxy. Every program is covered, whether or not it honors proxy settings.
 - **Secrets stay on the host.** Secret rules come from [fnox](https://fnox.jdx.dev) (`[proxy.rules]` in the workspace's `fnox.toml`). The sandbox gets placeholders (same length and prefix as the real value) in its environment; for a rule's host, agentd terminates TLS with a per-session CA the sandbox trusts, puts the real value into the rule's header only for the rule's methods and paths, and scrubs real values out of responses. HTTP/1.1 and HTTP/2, streaming, no size limits.
 - **Allowed hosts pass through untouched** (the server sees the client's own TLS); raw TCP by host and port (`github.com:22`). Everything else is refused: HTTPS and HTTP get a 403 explaining why. The machine agentd runs on (loopback, its own addresses) is always refused, without asking.
+- **Site logins:** for an API that signs in with a POST and a session cookie (no key to put in a header), `Egress(logins=[SiteLogin(...)])` has agentd sign in on the host and add the session's cookies to the sandbox's requests to that site. The sandbox sees neither the password nor the cookies: agentd posts the login's secrets (from fnox) to the login path itself, keeps the cookies in memory, drops the site's own `Set-Cookie` for them from responses and scrubs their values from response bodies. `methods` and `paths` say which requests go signed in (anything else goes as the sandbox sent it); the site's host and port are reachable without an allowance. `fingerprint` (the SHA-256 of the server's certificate) is for a site with a self-signed certificate: agentd talks only to a server presenting that certificate. A site reached by address works (`https://10.0.2.58:8971`). A login whose secrets are locked asks with an `unlock` approval the first time it's used; a login the site refuses is a 403 saying so, and isn't tried again for a minute. A 401 on a signed request ends the session, and the next request signs in again. `SiteLogin.from_login(d)` builds one from a browser login (`url`, `username`, `password`, `totp` naming fnox secrets) with an `api` table:
+
+  ```toml
+  ["nvr.example.com"]
+  url = "https://nvr.example.com/login"
+  username = "NVR_USERNAME"
+  password = "NVR_PASSWORD"
+
+  ["nvr.example.com".api]
+  login = "/api/login"                                  # POSTed on the host
+  json = { user = "username", password = "password" }   # body field = which of the login's secrets (or form = {...})
+  cookie = "session_token"                              # the cookies to keep (default: every one the login sets)
+  methods = ["GET"]                                     # the requests that go signed in (default: all)
+  paths = ["/api/**"]
+  fingerprint = "sha256:9f2c..."                        # for a self-signed certificate
+  headers = { "X-CSRF-Token" = "1" }                    # extra headers on the login request
+  ```
+
+  `logins=` may be a function returning the logins there are now, so an app can change them without restarting sandboxes. Site logins are HTTP/1.1.
+
 - **Approvals:** with `approvals=`, a blocked connection or a secret used outside its rule is announced to your webhook (signed, `X-Agentd-Signature`) and held ~25 s while an approver decides (`agentd serve`: `POST /v1/approvals/{id}` with `once`, `session`, `always` or `deny`). Not decided in time: the agent gets a 403 (`error.type` `agentd_egress`, `error.approval` with the id, `status: "pending"` and `retry_after`; `status: "deny"` if the human refused) and retries. Clients need a timeout of at least the hold + 15 s. `once` decided with nothing held (asked ahead with `request_access`, or after the hold ran out) lets the next matching request through, once. `always` saves the grant in `~/.agentd/egress/allow.toml` (host allowances, `[[secret_rules]]`, browser logins), which later sessions load; agentd never edits the fnox config, because fnox's daemon keys its cache on the config's contents and an edit would re-lock every unlocked secret. Rules you write yourself in fnox's `[proxy.rules]` still apply. Agents can ask ahead with the `request_access` skill (`agentd.egress.approvals.enable_access_skill`), and see what they can ask for with `list_secrets`: every secret in the fnox config (or just `Egress(secrets=[...])`) by name and description, the env var holding its placeholder, and the rules that let it be sent now; never values. A secret with no rule is read from fnox only once a rule or approval lets it be sent. Requests nobody decides expire after `expire` seconds (default 1 h); the `request_access`, `request_phone` and `request_browser` descriptions tell the agent so, and `request_access`'s also gives the hold, that client timeout and what the 403 means.
 - **Audit log** of every decision: `~/.agentd/egress/audit.jsonl` (never header values or bodies).
 - **Grants used:** each connection let through, or secret filled in, because of an approval is reported once per connection: a `grant.used` webhook event, and `Approvals(on_grant_used=...)` (called on the proxy's loop), with the session, time, `kind` (`connect` or `secret`), the grant (`approval` id, `decision`, and the `rule`: host and ports, or secret, host, header, methods and paths; `approval` is null for an "always" rule saved by an earlier run), the host, ip and port, and the method and path (no query) when the proxy sees them (not for connections passed through untouched). Also in the audit log as `grant_used`. What the config allows (`Egress(allow=...)`, fnox's `[proxy.rules]`) isn't reported. A served sandbox port (`kind` `serve`, see [sandboxes](sandboxes.md#serving-a-sandbox-port)) is reported for each connection dialed in, with its `name`, `port`, `host_port` and `peer`.
@@ -38,6 +58,7 @@ Setup: `agentd/sandbox/build.sh` builds `agentd-net` (needs cargo); `agentd-sand
 
 - `agentd.devices.android`: `Android(serial=..., apps={...})` + `enable_android_skills(...)`: screenshot (into the workspace), UI elements, tap, tap-by-text, type, keys, swipe, open app (allowlist), list apps; over adb.
 - `agentd.devices.browser`: `Browser(logins={...}, profile=BaseProfile(...))` + `enable_browser_skills(...)`: a real headed Chrome driven over the DevTools Protocol through a pipe with no automation tells, each lease on a clone of a long-lived base profile (encrypted at rest, merged back on close) or a throwaway one. Sites with a signed-in session are gated per session (`request_site`), tabs, popups, workers and WebSockets included, with a local policy proxy under everything; the agent navigates to a login form and `browser_fill_login(site)` fills it from fnox (fields picked by structure, only on the login's hosts, never submitted by agentd), at most two failed fills per site per 24 h; sensitive logins are signed out when the session ends. The agent reads the page as an accessibility outline (all frames, shadow DOM, stable refs) and acts by ref or by screen position (click, hover, drag, wheel, keys), and can hand a step to a person who watches and acts from their phone (`browser_ask_human`). Design: [browser-logins.md](browser-logins.md); tools: [browser-tools.md](browser-tools.md). `request_browser`, `request_login`, `request_site` and `request_access` wait up to the hold (default 25 s) for the human's answer before returning.
+- `agentd.devices.skill`: a workflow on either, approved once and run as a skill: a script in a sandbox of its own, on sessions held to a scope (`browser.scoped(...)`, `phone.scoped(...)`), with no lease. [device-skills.md](device-skills.md).
 
 **Connectors** (the user's own services, e.g. Google Calendar) run on the host too: OAuth through approvals (p2claw Connect by default; the grant stays with the p2claw agent), reads free once connected, every write approved per call with its arguments shown verbatim. [connectors.md](connectors.md).
 
@@ -150,6 +171,18 @@ One decision per connection:
 3. **Everything else**: the approval flow, or refused (TCP reset; for HTTPS
    that the proxy terminates, a 403 explaining what's missing).
 
+A server with routes (`Route`: method and path globs on one host:port, over
+HTTPS or plain HTTP, optionally pinned to its certificate's sha256) is handled
+like 1 too, HTTP/1.1 only: each request is checked against its routes, and
+anything else there gets a 403. Device skills' `[network] http` entries are
+routes (see [device-skills.md](device-skills.md#network)).
+
+A site with a login (`SiteLogin`) is handled like 1: TLS is terminated, and
+for the requests the login covers the proxy signs in on its own connection
+(one login at a time per site), then adds the session's cookies in place of
+any the sandbox sent under those names. The session lives in the proxy's
+memory, so it ends with the sandbox.
+
 Never the machine agentd runs on: loopback, its own addresses, or a name
 that resolves to one of them is refused whatever the allowlist or an approval
 says, and nobody is asked (audit `reason: "this host"`). That is where agentd
@@ -162,7 +195,8 @@ path globs, placeholder), plus agentd's grants. The sandbox gets one
 placeholder per secret (format-preserving when a rule gives one).
 
 Audit log (JSONL): time, sandbox, method, host, path, secrets injected,
-decision. Never header values or bodies.
+decision; a sign-in (`event: "login"`: site, status, cookie names) and
+`login` on the requests that went signed in. Never header values or bodies.
 
 ### Approvals and grants
 

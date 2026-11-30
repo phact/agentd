@@ -88,7 +88,7 @@ def site_entry(details: dict[str, Any]) -> str:
 @dataclass
 class Approval:
     id: str
-    kind: str  # connect | secret | serve | unlock | device | browser | browser_login | browser_site | browser_host | browser_login_retry | browser_human
+    kind: str  # connect | secret | serve | unlock | device | browser | browser_login | browser_site | browser_host | browser_login_retry | browser_human | flipper
     session: str
     details: dict[str, Any]
     reason: str = ""

@@ -19,8 +19,8 @@ from typing import Any
 
 from agentd import fnox
 from agentd.egress.ca import SessionCA
-from agentd.egress.policy import (Allow, Grant, Policy, SecretRule, fnox_config_files, fnox_get, load_rules,
-                                  load_secret_names, make_placeholder, opaque_placeholder)
+from agentd.egress.policy import (Allow, Grant, Policy, Route, SecretRule, SiteLogin, fnox_config_files, fnox_get,
+                                  load_rules, load_secret_names, make_placeholder, opaque_placeholder)
 from agentd.egress.proxy import EgressProxy
 from agentd.fnox import SecretMissing
 from agentd.sandbox.base import use_home
@@ -48,14 +48,24 @@ class Egress:
     ``[proxy.rules]`` (from the workspace's fnox config) to inject secrets.
     ``secrets``: which of fnox's secrets the sandbox gets a placeholder for and
     may ask to use (None: every secret in the fnox config; secrets with rules
-    always). ``approvals``: an :class:`agentd.egress.approvals.Approvals` to
+    always). ``logins``: :class:`~agentd.egress.policy.SiteLogin` s, sites whose
+    API agentd signs in to on the host so the sandbox's requests there go signed
+    in (a list, or a function returning the ones there are now; their secrets
+    come from fnox). ``routes``: :class:`~agentd.egress.policy.Route` s, servers the
+    sandbox reaches request by request (each request's method and path checked). ``approvals``: an :class:`agentd.egress.approvals.Approvals` to
     ask about anything else instead of refusing it. ``home``: where its audit
     log goes by default (``<home>/egress/audit.jsonl``; default ``~/.agentd``);
-    ``audit=None`` keeps none."""
+    ``audit=None`` keeps none. ``rules=False``: none of fnox's rules or secret
+    placeholders, only what ``logins`` sign in with. ``fnox_cwd``: where fnox's
+    config is found (default: the sandbox's workspace)."""
 
     allow: tuple[str, ...] = ()
     fnox: bool = True
     secrets: tuple[str, ...] | None = None
+    logins: Any = ()
+    routes: tuple[Any, ...] = ()
+    rules: bool = True
+    fnox_cwd: Path | None = None
     fnox_profile: str | None = None
     fnox_bin: str = "fnox"
     audit: Path | None = AUDIT
@@ -66,6 +76,9 @@ class Egress:
         if self.audit is AUDIT:
             object.__setattr__(self, "audit", use_home(self.home) / "egress" / "audit.jsonl")
         object.__setattr__(self, "allow", tuple(self.allow))
+        object.__setattr__(self, "routes", tuple(self.routes))
+        if not callable(self.logins):
+            object.__setattr__(self, "logins", tuple(self.logins))
         if self.secrets is not None:
             object.__setattr__(self, "secrets", tuple(self.secrets))
         for spec in self.allow:
@@ -77,7 +90,7 @@ class EgressSession:
 
     def __init__(self, egress: Egress, workspace: Path, socket_path: Path, session: str = ""):
         self.egress = egress
-        self.workspace = Path(workspace)
+        self.workspace = Path(egress.fnox_cwd or workspace)  # where fnox reads its config
         self.socket_path = Path(socket_path)
         self.session = session
         self.ca = SessionCA()
@@ -90,7 +103,7 @@ class EgressSession:
         e = self.egress
         rules: list[SecretRule] = []
         secrets: dict[str, str] = {}
-        if e.fnox:
+        if e.fnox and e.rules:
             self.config_files = await asyncio.to_thread(
                 fnox_config_files, self.workspace, fnox=e.fnox_bin, profile=e.fnox_profile)
             rules = load_rules(self.config_files)
@@ -119,7 +132,8 @@ class EgressSession:
             self.descriptions.setdefault(r.secret, "")
         for name in self.descriptions:
             self.placeholders.setdefault(name, opaque_placeholder())
-        policy = Policy(rules=rules, allows=[Allow.parse(a) for a in e.allow])
+        policy = Policy(rules=rules, allows=[Allow.parse(a) for a in e.allow], logins=e.logins if e.fnox else (),
+                        routes=list(e.routes))
         ask = None
         if e.approvals is not None:
             ask = e.approvals.asker(self, policy)
@@ -154,6 +168,10 @@ class EgressSession:
         e = self.egress
         return fnox.fill(names, password, cwd=self.workspace, fnox=e.fnox_bin, profile=e.fnox_profile)
 
+    def list_logins(self) -> list[dict[str, Any]]:
+        """The sites the sandbox's requests go signed in to (never the secrets behind them)."""
+        return [login.summary() for login in self.policy.site_logins()] if self.proxy is not None else []
+
     def list_secrets(self) -> list[dict[str, Any]]:
         """What the sandbox can use or ask for: names, descriptions, env vars and rules (never values)."""
         policy = self.proxy.policy if self.proxy is not None else Policy()
@@ -186,4 +204,4 @@ class EgressSession:
         return script, self.ca.pem
 
 
-__all__ = ["Egress", "EgressSession", "EgressProxy", "Policy", "SecretRule", "Allow", "Grant"]
+__all__ = ["Egress", "EgressSession", "EgressProxy", "Policy", "SecretRule", "SiteLogin", "Route", "Allow", "Grant"]

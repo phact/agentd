@@ -11,7 +11,13 @@ destination (``host`` when the guest resolved a name, ``dst`` / ``port``).
     a 403 explaining which rule is missing. Responses are scrubbed of real
     values (streamed; same-length replacement). The upstream connection is
     opened first, so the sandbox is offered exactly the protocol the real
-    server speaks (HTTP/2 or HTTP/1.1).
+    server speaks (HTTP/2 or HTTP/1.1). A site with a login
+    (:class:`~agentd.egress.policy.SiteLogin`) is intercepted too: the proxy
+    signs in there itself and adds the session's cookies to the requests the
+    login covers; the sandbox sees neither the password nor the cookies. So is
+    a server with routes (:class:`~agentd.egress.policy.Route`), over HTTPS or
+    plain HTTP: each request's method and path is checked against them, and
+    anything else there gets a 403.
   * **pass**: allowed host/port: bytes spliced to the real destination,
     untouched (the server sees the client's own TLS).
   * **deny**: closed. With approvals, first held while an approver decides
@@ -30,19 +36,21 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import hashlib
 import ipaddress
 import json
 import logging
 import socket
 import ssl
 import time
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable
 
 import h11
 
 from agentd.egress.ca import SessionCA
-from agentd.egress.policy import Grant, Policy, SecretRule
+from agentd.egress.policy import Grant, Policy, SecretRule, SiteLogin
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +58,7 @@ _CHUNK = 64 * 1024
 _UPSTREAM_CA: str | None = None
 _LOCAL_UPSTREAMS = False  # tests: reach a local test server
 RETRY_AFTER = 30  # seconds, in a pending approval's 403
+LOGIN_RETRY = 60  # seconds before a login the site refused is tried again (sites lock out repeated failures)
 ACCEPT = b"\x01"  # to agentd-net: let the guest's bytes flow (closing instead refuses)
 
 
@@ -64,7 +73,14 @@ def _approval(detail: dict, approval_id: str | None, status: str | None) -> str:
     return " (an approval is pending; retry later)"
 
 
-def upstream_context(alpn: tuple[str, ...]) -> ssl.SSLContext:
+def upstream_context(alpn: tuple[str, ...], pinned: bool = False) -> ssl.SSLContext:
+    """``pinned``: no CA is asked; the caller compares the server's certificate with the one it expects."""
+    if pinned:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        ctx.set_alpn_protocols(list(alpn))
+        return ctx
     if _UPSTREAM_CA is not None:  # tests: trust a local test server
         ctx = ssl.create_default_context(cadata=_UPSTREAM_CA)
         ctx.set_alpn_protocols(list(alpn))
@@ -171,6 +187,75 @@ class Refused(Exception):
         self.detail = detail
 
 
+def _cookie_name(line: bytes | str) -> str:
+    """The cookie a Set-Cookie header sets."""
+    if isinstance(line, bytes):
+        line = line.decode("latin-1")
+    return line.split(";", 1)[0].partition("=")[0].strip()
+
+
+class SiteSession:
+    """What signing in to a site got: its cookies (host memory only), and when they end if the site said."""
+
+    def __init__(self) -> None:
+        self.cookies: dict[str, str] = {}
+        self.expires: float | None = None
+
+    def set(self, lines: list[str], wanted: tuple[str, ...] = ()) -> None:
+        """Take in Set-Cookie headers (``wanted``: only these names; empty: all of them)."""
+        for line in lines:
+            first, *attrs = line.split(";")
+            name, sep, value = first.strip().partition("=")
+            if not sep or not name or (wanted and name not in wanted):
+                continue
+            ends = None
+            for attr in attrs:
+                key, _, v = attr.strip().partition("=")
+                try:
+                    if key.lower() == "max-age":
+                        ends = time.time() + int(v)
+                    elif key.lower() == "expires" and ends is None:
+                        # a date, or (some servers) a bare timestamp
+                        ends = float(v) if v.strip().isdigit() else parsedate_to_datetime(v).timestamp()
+                except (ValueError, TypeError, OverflowError, IndexError):
+                    pass
+            if not value or (ends is not None and ends <= time.time()):
+                self.cookies.pop(name, None)  # the site took it back
+                continue
+            self.cookies[name] = value
+            if ends is not None:
+                self.expires = ends if self.expires is None else min(self.expires, ends)
+
+    def ended(self) -> bool:
+        return not self.cookies or (self.expires is not None and time.time() > self.expires - 30)
+
+
+async def _post(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, host: str, path: str,
+                content_type: str, body: bytes, extra: tuple[tuple[str, str], ...] = ()) -> tuple[int, list[str]]:
+    """POST ``body`` on an open connection: the answer's status and its Set-Cookie headers."""
+    conn = h11.Connection(h11.CLIENT)
+    headers = [("host", host), ("content-type", content_type), ("content-length", str(len(body))),
+               ("accept", "application/json, */*"), ("accept-encoding", "identity"), ("connection", "close"), *extra]
+    writer.write(conn.send(h11.Request(method="POST", target=path, headers=headers))
+                 + conn.send(h11.Data(data=body)) + conn.send(h11.EndOfMessage()))
+    await writer.drain()
+    status, cookies, size = 0, [], 0
+    while True:
+        event = conn.next_event()
+        if event is h11.NEED_DATA:
+            conn.receive_data(await reader.read(_CHUNK))
+        elif isinstance(event, h11.Response):
+            status = event.status_code
+            cookies = [v.decode("latin-1") for n, v in event.headers if n == b"set-cookie"]
+        elif isinstance(event, h11.Data):
+            size += len(event.data)
+            if size > 1024 * 1024:  # the body is of no use here
+                break
+        elif not isinstance(event, h11.InformationalResponse):
+            break
+    return status, cookies
+
+
 class EgressProxy:
     def __init__(
         self,
@@ -199,6 +284,9 @@ class EgressProxy:
         self.masks: dict[bytes, bytes] = {}
         for name, value in secrets.items():
             self._mask(name, value)
+        self._sessions: dict[SiteLogin, SiteSession] = {}        # the sites signed in to
+        self._login_locks: dict[SiteLogin, asyncio.Lock] = {}
+        self._login_failed: dict[SiteLogin, tuple[float, Refused]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         if load is not None:
             from agentd import fnox
@@ -207,6 +295,8 @@ class EgressProxy:
         self._server: asyncio.base_events.Server | None = None
 
     def _mask(self, name: str, value: str) -> None:
+        if any(name == login.username for login in self.policy.site_logins()):
+            return  # a name, not a secret: scrubbing it would garble ordinary words in responses
         ph = self.placeholders.get(name, "")
         self.masks[value.encode()] = ph.encode() if len(ph) == len(value) else b"*" * len(value)
 
@@ -379,15 +469,49 @@ class EgressProxy:
         writer.write(ACCEPT)
         await _splice(reader, writer, up_reader, up_writer)
 
+    async def _upstream(self, conn: Conn, alpn: tuple[str, ...], login: SiteLogin | None = None,
+                        fingerprint: str | None = None):
+        """A TLS connection to ``conn``'s server: its certificate verified, or for a login or a
+        route with a fingerprint, the very certificate that names."""
+        fingerprint = fingerprint or (login.fingerprint if login is not None else None)
+        pinned = fingerprint is not None
+        reader, writer = await _open(conn.addrs, conn.port, ssl=upstream_context(alpn, pinned),
+                                     server_hostname=conn.host or conn.ip)
+        if pinned:
+            ssl_obj = writer.get_extra_info("ssl_object")
+            der = ssl_obj.getpeercert(binary_form=True) if ssl_obj else None
+            if hashlib.sha256(der or b"").hexdigest() != fingerprint:
+                writer.close()
+                raise ConnectionError(f"{login.site if login else conn.host or conn.ip} didn't present the "
+                                      f"certificate {'its login' if login else 'its route'} expects "
+                                      f"(it has {hashlib.sha256(der or b'').hexdigest()})")
+        return reader, writer
+
     async def _intercept(self, reader, writer, conn: Conn) -> None:
-        host, port = conn.host, conn.port
+        host, port = conn.host or conn.ip, conn.port
+        login = self.policy.login_for(conn.host, conn.ip, port)
+        routes = self.policy.routes_for(conn.host, conn.ip, port)
+        if routes and not routes[0].tls:  # plain HTTP: read as it comes
+            try:
+                up_reader, up_writer = await _open(conn.addrs, port)
+            except (OSError, asyncio.TimeoutError) as e:
+                self.audit(event="upstream_failed", host=host, port=port, error=str(e)[:200] or type(e).__name__)
+                return
+            writer.write(ACCEPT)
+            try:
+                await self._http1(conn, reader, writer, up_reader, up_writer)
+            finally:
+                up_writer.close()
+            return
+        pin = next((r.fingerprint for r in routes if r.fingerprint), None)
         # Learn what the real server speaks first, then let the sandbox choose
-        # among those; the upstream connection used matches the sandbox's choice.
+        # among those; the upstream connection used matches the sandbox's choice
+        # (HTTP/1.1 only, where requests are checked one by one).
+        alpn = ("http/1.1",) if login or routes else ("h2", "http/1.1")
         try:
-            up_reader, up_writer = await _open(
-                conn.addrs, port, ssl=upstream_context(("h2", "http/1.1")), server_hostname=host)
+            up_reader, up_writer = await self._upstream(conn, alpn, login, pin)
         except (OSError, asyncio.TimeoutError, ssl.SSLError) as e:
-            self.audit(event="upstream_failed", host=host, port=port, error=str(e)[:200] or type(e).__name__)
+            self.audit(event="upstream_failed", host=host, port=port, error=str(e)[:300] or type(e).__name__)
             return
         ssl_obj = up_writer.get_extra_info("ssl_object")
         upstream_h2 = (ssl_obj.selected_alpn_protocol() if ssl_obj else None) == "h2"
@@ -412,8 +536,7 @@ class EgressProxy:
             if upstream_h2:  # the sandbox wants HTTP/1.1: reconnect upstream to match
                 up_writer.close()
                 try:
-                    up_reader, up_writer = await _open(
-                        conn.addrs, port, ssl=upstream_context(("http/1.1",)), server_hostname=host)
+                    up_reader, up_writer = await self._upstream(conn, ("http/1.1",), login, pin)
                 except (OSError, asyncio.TimeoutError, ssl.SSLError) as e:
                     self.audit(event="upstream_failed", host=host, port=port, error=str(e)[:200] or type(e).__name__)
                     return
@@ -529,8 +652,119 @@ class EgressProxy:
             e.approval_id, e.approval_status = approval_id, status
             raise
 
+    # ------------------------------------------------------------------ #
+    # Site logins
+    # ------------------------------------------------------------------ #
+
+    async def _load_login(self, login: SiteLogin, detail: dict[str, Any]) -> None:
+        """Read ``login``'s secrets from fnox; ones locked there are asked about (an ``unlock``
+        approval). Refused when they can't be had."""
+        from agentd.fnox import SecretMissing
+
+        async def read(names: list[str]) -> list[str]:
+            locked = []
+            for name in names:
+                try:
+                    await self.load(name)
+                except SecretMissing:
+                    locked.append(name)
+            return locked
+
+        missing = [n for n in login.secrets if n not in self.secrets]
+        if missing and self.load is not None:
+            locked = await read(missing)
+            if locked:
+                message = f"agentd egress: the login for {login.site} is locked in fnox"
+                if self.ask is None:
+                    raise Refused(message + " (and no approver is configured to unlock it)", {**detail, "locked": True})
+                approved, approval_id, status = await self.ask("unlock", secrets=locked, host=login.site)
+                if approved:
+                    locked = await read(locked)
+                if locked:
+                    e = Refused(message, {**detail, "locked": True})
+                    e.approval_id, e.approval_status = approval_id, status
+                    raise e
+        missing = [n for n in login.secrets if n not in self.secrets]
+        if missing:
+            raise Refused(f"agentd egress: {', '.join(missing)} couldn't be read from fnox on the host",
+                          {**detail, "unavailable": True})
+
+    async def _log_in(self, conn: Conn, login: SiteLogin) -> SiteSession:
+        """Sign in to ``login``'s site, on the host: the session its answer set up."""
+        site, detail = login.site, {"login": login.site, "host": conn.host or conn.ip}
+        await self._load_login(login, detail)
+        body, content_type = login.body({n: self.secrets[n] for n in login.secrets})
+        name = conn.host or conn.ip
+        try:
+            reader, writer = await self._upstream(conn, ("http/1.1",), login)
+            try:
+                status, lines = await asyncio.wait_for(_post(
+                    reader, writer, name if conn.port == 443 else f"{name}:{conn.port}", login.path, content_type,
+                    body, login.headers), 30)
+            finally:
+                writer.close()
+        except (OSError, asyncio.TimeoutError, ssl.SSLError, h11.ProtocolError) as e:
+            self.audit(event="login", site=site, error=str(e)[:200] or type(e).__name__)
+            raise Refused(f"agentd egress: couldn't reach {site} to sign in ({str(e)[:120] or type(e).__name__})",
+                          {**detail, "unavailable": True})
+        session = SiteSession()
+        session.set(lines, login.cookies)
+        self.audit(event="login", site=site, status=status, cookies=sorted(session.cookies))
+        if status >= 400 or not session.cookies:
+            why = f"HTTP {status}" if status >= 400 else f"HTTP {status}, but no session cookie"
+            raise Refused(f"agentd egress: {site} refused the saved login ({why}); it's tried again in a minute",
+                          {**detail, "status": status})
+        for value in session.cookies.values():
+            self.masks[value.encode()] = b"*" * len(value)
+        return session
+
+    async def sign_in(self, conn: Conn, login: SiteLogin,
+                      headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
+        """``headers`` with the cookies of ``login``'s session, signing in first when there's
+        none (or it ended). Refused when that can't be done."""
+        async with self._login_locks.setdefault(login, asyncio.Lock()):
+            session = self._sessions.get(login)
+            if session is None or session.ended():
+                self._sessions.pop(login, None)
+                failed = self._login_failed.get(login)
+                if failed and time.time() - failed[0] < LOGIN_RETRY:
+                    raise failed[1]
+                try:
+                    session = await self._log_in(conn, login)
+                except Refused as e:
+                    if "status" in e.detail:  # the site said no: don't hammer it
+                        self._login_failed[login] = (time.time(), e)
+                    raise
+                self._login_failed.pop(login, None)
+                self._sessions[login] = session
+        theirs: list[str] = []
+        out = []
+        for name, value in headers:
+            if name.lower() == b"cookie":
+                theirs += [c.strip() for c in value.decode("latin-1").split(";")
+                           if c.strip() and c.partition("=")[0].strip() not in session.cookies]
+            else:
+                out.append((name, value))
+        cookie = "; ".join(theirs + [f"{k}={v}" for k, v in session.cookies.items()])
+        return out + [(b"cookie", cookie.encode("latin-1"))]
+
+    def signed_response(self, login: SiteLogin, status: int, headers: list[tuple[bytes, bytes]]) -> list:
+        """A signed-in request's response headers without the session's own Set-Cookie (the
+        session keeps what they say). A 401 ends the session: the next request signs in again."""
+        session = self._sessions.get(login)
+        if session is None:
+            return list(headers)
+        names = set(session.cookies) | set(login.cookies)
+        mine = [v.decode("latin-1") for n, v in headers if n.lower() == b"set-cookie" and _cookie_name(v) in names]
+        session.set(mine)
+        for value in session.cookies.values():
+            self.masks.setdefault(value.encode(), b"*" * len(value))
+        if status == 401 or not session.cookies:
+            self._sessions.pop(login, None)
+        return [(n, v) for n, v in headers if not (n.lower() == b"set-cookie" and _cookie_name(v) in names)]
+
     async def _http1(self, conn: Conn, reader, writer, up_reader, up_writer) -> None:
-        host = conn.host
+        host = conn.host or conn.ip
         down = h11.Connection(h11.SERVER)
         up = h11.Connection(h11.CLIENT)
 
@@ -549,19 +783,32 @@ class EgressProxy:
             method = event.method.decode()
             path = event.target.decode("latin-1")
             grants: list = []
+            login = self.policy.login_for(conn.host, conn.ip, conn.port)
+            if login is not None and not login.matches(method, path):
+                login = None  # not a request the login covers: it goes as the sandbox sent it
+            routes = self.policy.routes_for(conn.host, conn.ip, conn.port)
             try:
+                if routes and not any(r.matches(method, path) for r in routes):
+                    raise Refused(f"agentd egress: {method} {host}{path.split('?', 1)[0]} isn't a request "
+                                  "this sandbox may make there",
+                                  {"host": host, "method": method, "path": path.split("?", 1)[0],
+                                   "allowed": [r.describe() for r in routes]})
                 headers, used = await self.inject_or_ask(host, method, path, list(event.headers), grants)
+                if login is not None:
+                    headers = await self.sign_in(conn, login, headers)
             except Refused as e:
                 approval_id = getattr(e, "approval_id", None)
                 self.audit(event="refused", host=host, method=method, path=path.split("?", 1)[0],
-                           secret=e.detail.get("secret"), approval=approval_id)
+                           secret=e.detail.get("secret"), approval=approval_id,
+                           **({"login": e.detail["login"]} if e.detail.get("login") else {}))
                 body = self.refusal_body(e)
                 writer.write(down.send(h11.Response(status_code=403, headers=[
                     (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
                     (b"connection", b"close")])) + down.send(h11.Data(data=body)) + down.send(h11.EndOfMessage()))
                 await writer.drain()
                 return
-            self.audit(event="request", host=host, method=method, path=path.split("?", 1)[0], secrets=used)
+            self.audit(event="request", host=host, method=method, path=path.split("?", 1)[0], secrets=used,
+                       **({"login": login.site} if login is not None else {}))
             self.requested(conn, method, path, grants)
             # Responses must stay scrubbable: no compression from the server.
             headers = [(n, v) for n, v in headers if n.lower() not in (b"accept-encoding", b"expect")]
@@ -589,9 +836,11 @@ class EgressProxy:
                 if isinstance(ev, h11.InformationalResponse):
                     writer.write(down.send(ev))
                 elif isinstance(ev, h11.Response):
+                    answered = list(ev.headers) if login is None else self.signed_response(
+                        login, ev.status_code, list(ev.headers))
                     writer.write(down.send(h11.Response(
                         status_code=ev.status_code, reason=ev.reason, http_version=ev.http_version,
-                        headers=[(n, scrub.text(v)) for n, v in ev.headers])))
+                        headers=[(n, scrub.text(v)) for n, v in answered])))
                 elif isinstance(ev, h11.Data):
                     out = scrub.feed(ev.data)
                     if out:
