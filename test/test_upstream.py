@@ -395,4 +395,15 @@ def test_compressed_requests_pass_through_as_sent():
 def test_claude_sandbox_turns_off_claude_ai():
     from agentd.harness.claude_cli import SANDBOX_SETTINGS, sandbox_env
     assert sandbox_env()["CLAUDE_CODE_DISABLE_ARTIFACT"] == "1"
-    assert SANDBOX_SETTINGS == {"enableArtifact": False, "autoUploadSessions": False, "disableRemoteControl": True}
+    assert SANDBOX_SETTINGS == {"enableArtifact": False, "autoUploadSessions": False, "disableRemoteControl": True,
+                                "cleanupPeriodDays": 36500}
+
+
+def test_claude_sandbox_never_sweeps_the_transcript_store():
+    # The sandbox's ~/.claude/projects/<workspace> is agentd's store: the CLI's
+    # retention sweep must not run against it.
+    import json
+    from agentd.harness.claude_code import ClaudeCodeHarness
+    for live in (True, False):
+        argv = ClaudeCodeHarness(executor=None)._argv(model=None, resume=None, append_system_prompt=None, live=live)
+        assert json.loads(argv[argv.index("--settings") + 1])["cleanupPeriodDays"] >= 3650

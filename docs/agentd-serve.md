@@ -25,7 +25,8 @@ Turns use the Responses API above (`harness`, `model`, `input`, `instructions`, 
 | `background=true` | the turn runs server-side; reattach with `GET /v1/responses/{id}?stream=true&starting_after=N`, stop it with `POST /v1/responses/{id}/cancel` (otherwise a turn is tied to its request: hanging up cancels it) |
 | `/v1/sessions[/{id}[/transcript]]`, `DELETE /v1/sessions/{id}` | list, inspect, read (paged) and close sessions |
 | `/v1/schedules` | timed turns: `{"input": ..., "every": "0 9 * * 1-5", "timezone": "America/New_York", "session_id": ...}` or `"at"`, or `"every": "30m"`; persisted, never overlapping |
-| `/v1/legacy/claude-code[/{id}]` | Claude Code sessions run on the host outside agentd, read-only and paged |
+| `/v1/legacy/claude-code[/{id}]` | Claude Code sessions run on the host outside agentd, read-only and paged; `live` names the running `claude` that holds one |
+| `POST /v1/legacy/claude-code/{id}/adopt` | continue one as an agentd session in a sandbox on its project directory (which must be under `workspace_roots`); while a running `claude` holds it, only a copy (`fork: true`) |
 | `/v1/harnesses`, `/v1/models` | which harnesses are ready (and why not) with their default and available models; an OpenAI-style model list naming the harnesses for each |
 | `/v1/info` | box, version, harnesses (and which are ready), images |
 
@@ -201,6 +202,7 @@ Responses API lacks.
 | `DELETE /v1/schedules/{id}` | Remove a schedule; a run in progress finishes (cancel it separately). |
 | `GET /v1/legacy/claude-code` | Raw Claude Code sessions in `~/.claude/projects`, read-only. agentd's own sessions (copied there by transcript sync) are left out. |
 | `GET /v1/legacy/claude-code/{id}?cursor=&limit=` | One legacy transcript, paged. |
+| `POST /v1/legacy/claude-code/{id}/adopt` | Make one an agentd session (`harness: claude-code`, `adopted_from: <id>`, optional `model`/`image`) whose first turn resumes it by id in a sandbox on its recorded `cwd`; the transcript and the project's `memory/` sync both ways, so `claude --resume` on the host still continues it. Local callers and `drivers` only. 409 while a running `claude` holds it (from Claude Code's `~/.claude/sessions/<pid>.json`, pid and start time checked), unless `fork: true`: then a copy (agentd.harness.fork, every turn kept) is adopted, `forked_from` names the original, and the original is left to its terminal. 400 if its directory isn't under `workspace_roots`. |
 
 **Paging.** Transcripts are JSONL and can be large, so transcript endpoints
 return pages of turns with an opaque `cursor` (a position in the file) and a
@@ -337,7 +339,9 @@ each call; it holds the p2claw socket that sandboxes can't reach.
   - `fleet_boxes()`: configured and reachable boxes.
   - `fleet_sessions(box)`, `fleet_read(box, session, query)`: list and read,
     including legacy Claude Code transcripts.
-  - `fleet_start(box, workspace, prompt, harness)`: start a sandboxed session.
+  - `fleet_start(box, workspace, prompt, harness, legacy_session)`: start a sandboxed
+    session, or with `legacy_session` adopt a raw Claude Code session (a copy of it with
+    `fork`, e.g. while it's open in a terminal) and send it the prompt.
   - `fleet_send(box, session, prompt)`: send a turn and return the reply, or
     run it in the background and return its response id to check later.
   - `fleet_schedule(box, session, prompt, when)`, `fleet_unschedule(...)`.

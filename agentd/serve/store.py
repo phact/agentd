@@ -36,6 +36,8 @@ class Session:
     last_activity: float = field(default_factory=time.time)
     last_response_id: str | None = None   # turns continue from here
     native_session_id: str | None = None  # the harness's own session id
+    adopted_from: str | None = None       # the raw Claude Code session it continues, if adopted
+    forked_from: str | None = None        # ...a copy of which, left as it was, if it was forked
     closed: bool = False
 
     def public(self) -> dict[str, Any]:
@@ -78,7 +80,8 @@ class Store:
         self.save()
 
     def native_ids(self) -> set[str]:
-        return {s.native_session_id for s in self.sessions.values() if s.native_session_id}
+        """Harness session ids agentd's sessions hold or were adopted from."""
+        return {i for s in self.sessions.values() for i in (s.native_session_id, s.adopted_from) if i}
 
     # Final responses -------------------------------------------------------
 

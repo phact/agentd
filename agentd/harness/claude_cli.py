@@ -37,7 +37,11 @@ def sandbox_env() -> dict[str, str]:
 
 
 # Flag settings outrank the workspace's own .claude/settings.json.
-SANDBOX_SETTINGS = {"enableArtifact": False, "autoUploadSessions": False, "disableRemoteControl": True}
+# cleanupPeriodDays: the sandbox's ~/.claude/projects/<workspace> is agentd's
+# transcript store, so Claude Code's default 30-day sweep would delete from it
+# (0 fails validation; a large value keeps everything).
+SANDBOX_SETTINGS = {"enableArtifact": False, "autoUploadSessions": False, "disableRemoteControl": True,
+                    "cleanupPeriodDays": 36500}
 
 
 def claude_argv(

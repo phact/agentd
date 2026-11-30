@@ -151,6 +151,20 @@ def test_fleet_skills(served, tmp_path):
                                             timezone="America/New_York")
             assert sch["id"].startswith("sch_")
             assert (await f["fleet_unschedule"](box=target, schedule_id=sch["id"]))["removed"] == sch["id"]
+            # A raw Claude Code session on "here", continued in a sandbox (local callers may adopt).
+            from agentd.harness.transcripts import claude_project_dirname
+            proj = (root / "ws" / "old").resolve()
+            proj.mkdir(parents=True)
+            raw = cfg.claude_projects / claude_project_dirname(proj) / "raw-1.jsonl"
+            raw.parent.mkdir(parents=True)
+            raw.write_text(json.dumps({"type": "user", "cwd": str(proj),
+                                       "message": {"role": "user", "content": "the old task"}}) + "\n")
+            legacy = await f["fleet_sessions"](box="here", legacy=True)
+            assert [(s["id"], s["live"]) for s in legacy] == [("raw-1", None)]
+            adopted = await f["fleet_start"](box="here", prompt="pick it up", legacy_session="raw-1")
+            assert adopted["reply"].startswith("hi #") and adopted["session"].startswith("ses_")
+            assert harness.calls[-1]["kwargs"] == {"session_id": "raw-1"} and harness.calls[-1]["cwd"] == proj
+            assert await f["fleet_sessions"](box="here", legacy=True) == []
             if "peek" in fleet.boxes:
                 with pytest.raises(PermissionError, match="read-only"):
                     await f["fleet_send"](box="peek", session=sid, prompt="x")

@@ -132,6 +132,8 @@ class Server:
         prev = previous or session.last_response_id
         if prev:
             kwargs["previous_response_id"] = prev
+        elif session.native_session_id and (body.get("harness") or session.harness) == session.harness:
+            kwargs["session_id"] = session.native_session_id  # adopted: resume that Claude Code session itself
         return session, kwargs
 
     def start_turn(self, who: str, body: dict[str, Any], *, background: bool) -> Turn:
@@ -236,6 +238,7 @@ class Server:
         r.add_post("/v1/approvals/{id}/revoke", self.h_revoke)
         r.add_get("/v1/legacy/claude-code", self.h_legacy_list)
         r.add_get("/v1/legacy/claude-code/{id}", self.h_legacy_transcript)
+        r.add_post("/v1/legacy/claude-code/{id}/adopt", self.h_legacy_adopt)
         return app
 
     async def h_info(self, request: web.Request) -> web.Response:
@@ -496,7 +499,9 @@ class Server:
 
     async def h_legacy_list(self, request: web.Request) -> web.Response:
         q = request.query
-        sessions = await asyncio.to_thread(legacy.list_sessions, self.config.claude_projects, self._legacy_exclude())
+        live = await asyncio.to_thread(legacy.live_sessions, legacy.sessions_dir(self.config.claude_projects))
+        sessions = await asyncio.to_thread(legacy.list_sessions, self.config.claude_projects, self._legacy_exclude(),
+                                           live)
         page, nxt = page_list(sessions, cursor=q.get("cursor"), limit=int(q.get("limit", "100")))
         return web.json_response({"data": page, "next_cursor": nxt})
 
@@ -508,6 +513,52 @@ class Server:
         page, nxt = await asyncio.to_thread(page_jsonl, path, cursor=q.get("cursor"),
                                             limit=int(q.get("limit", "50")), order=q.get("order", "asc"))
         return web.json_response({"data": page, "next_cursor": nxt})
+
+    async def h_legacy_adopt(self, request: web.Request) -> web.Response:
+        """Make a raw Claude Code session an agentd session: its turns resume it (same id) in a
+        sandbox on its project directory, and its transcript syncs back, so ``claude --resume``
+        on the host still continues it. With ``fork``, a copy of it is adopted instead
+        (agentd.harness.fork) and the original is left as it is."""
+        from agentd.harness import fork, transcripts
+
+        who = request["who"]
+        if who != LOCAL and who not in self.config.drivers:
+            raise HTTPError(403, "only local callers and configured drivers can adopt this box's Claude Code sessions",
+                            "permission_error")
+        body = await request.json() if request.can_read_body else {}
+        native_id = request.match_info["id"]
+        path = legacy.find_session(self.config.claude_projects, native_id, self._legacy_exclude())
+        if path is None:
+            raise HTTPError(404, f"no legacy Claude Code session {native_id}", "not_found_error")
+        live = await asyncio.to_thread(legacy.live_sessions, legacy.sessions_dir(self.config.claude_projects))
+        if native_id in live and not body.get("fork"):
+            proc = live[native_id]
+            raise HTTPError(409, f"Claude Code session {native_id} is open in a running claude "
+                                 f"({proc.get('name') or 'pid'} {proc['pid']}); exit it first, so two processes "
+                                 "don't write one history, or pass fork=true to continue a copy", "conflict_error")
+        info = await asyncio.to_thread(legacy.summary, path)
+        if not info["cwd"]:
+            raise HTTPError(400, f"session {native_id} doesn't say which directory it ran in")
+        sid = new_id("ses")
+        try:
+            workspace = self.config.resolve_workspace(info["cwd"], sid)
+        except ValueError as e:
+            raise HTTPError(400, f"{e}; add it to workspace_roots to adopt sessions from there") from None
+        if not workspace.is_dir():
+            raise HTTPError(400, f"session {native_id}'s directory {workspace} no longer exists")
+        if transcripts.claude_project_dirname(workspace) != path.parent.name:
+            # e.g. it ran in a symlinked path: resuming files under the resolved one wouldn't find it
+            raise HTTPError(409, f"session {native_id} is filed under {path.parent.name}, not under its "
+                                 f"directory's {transcripts.claude_project_dirname(workspace)}", "conflict_error")
+        forked_from = None
+        if body.get("fork"):
+            turns = await asyncio.to_thread(fork.claude_turns, path)
+            forked_from, native_id = native_id, await asyncio.to_thread(fork.fork_claude, path, [True] * len(turns))
+        session = Session(id=sid, owner=who, harness="claude-code", workspace=str(workspace),
+                          model=body.get("model"), image=body.get("image"), title=info["title"],
+                          native_session_id=native_id, adopted_from=native_id, forked_from=forked_from)
+        self.store.add(session)
+        return web.json_response(self._session_view(session))
 
     # ------------------------------------------------------------------ #
     # Lifecycle
