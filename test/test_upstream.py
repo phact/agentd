@@ -145,6 +145,65 @@ def test_translated_upstream_errors_become_response_failed():
     asyncio.run(main())
 
 
+def test_a_full_context_reaches_codex_as_one():
+    """A server that refuses a prompt too long for its model says so its own way (here a LAN
+    engine's, in a stream and as a chat error): Codex gets response.failed with the code it
+    takes as a full context. Another error keeps its code. And the request Codex compacts
+    with, which has no tools, goes without its tool_choice (such an engine refuses it)."""
+    async def main():
+        said = {"message": "prompt length 20012 out of range"}
+        seen = []
+
+        async def responses(request):
+            seen.append(await request.json())
+            r = web.StreamResponse(headers={"content-type": "text/event-stream"})
+            await r.prepare(request)
+            event = {"type": "error", "code": "server_error", "message": said["message"], "param": None}
+            await r.write(f"event: error\ndata: {json.dumps(event)}\n\n".encode())
+            await r.write_eof()
+            return r
+
+        async def chat(request):
+            return web.json_response({"detail": said["message"]}, status=400)
+        app = web.Application()
+        app.router.add_post("/v1/responses", responses)
+        app.router.add_post("/v1/chat/completions", chat)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        port = _free_port()
+        await web.TCPSite(runner, "127.0.0.1", port).start()
+        tmp = Path(tempfile.mkdtemp(dir="/tmp"))
+        proxies = [ModelProxy(tmp / "p.sock", NoCredentials(), f"http://127.0.0.1:{port}", ("/v1/",),
+                              flatten_namespaces=True),
+                   ModelProxy(tmp / "c.sock", NoCredentials(), f"http://127.0.0.1:{port}", ("/v1/",),
+                              responses_via_chat=f"http://127.0.0.1:{port}/v1")]
+
+        async def failure(proxy):
+            async with aiohttp.ClientSession(connector=aiohttp.UnixConnector(path=str(proxy.socket_path))) as http:
+                body = {"model": "m", "input": "hi", "stream": True, "tools": [], "tool_choice": "auto"}
+                async with http.post("http://x/v1/responses", json=body) as r:
+                    text = await r.text()
+            events = [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: ")]
+            assert events[-1]["type"] == "response.failed", text
+            assert "event: error" not in text
+            return events[-1]["response"]["error"]
+        try:
+            for proxy in proxies:
+                await proxy.start()
+                error = await failure(proxy)
+                assert error["code"] == "context_length_exceeded" and said["message"] in error["message"], error
+            said["message"] = "the model fell over"
+            assert (await failure(proxies[0])) == {"code": "server_error", "message": "the model fell over"}
+            assert (await failure(proxies[1]))["code"] == "upstream_error"
+            assert seen and all("tool_choice" not in body and body["input"] == "hi" for body in seen), seen
+        finally:
+            for proxy in proxies:
+                await proxy.stop()
+            await runner.cleanup()
+
+    asyncio.run(main())
+
+
 NAMESPACED = [{"type": "function", "name": "exec_command", "parameters": {"type": "object"}},
               {"type": "namespace", "name": "mcp__agentd", "description": "Rosey's tools",
                "tools": [{"type": "function", "name": "set_timer", "parameters": {"type": "object"}},

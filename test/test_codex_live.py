@@ -5,12 +5,17 @@ host). One process per conversation, new questions folded into a running turn,
 interrupt, idle close and resume, and the one-shot ``codex exec`` mode.
 """
 import asyncio
+import json
 import os
+import socket
+import threading
 from pathlib import Path
 
 import pytest
+from aiohttp import web
 
 from agentd.harness.codex import CodexHarness
+from agentd.model_proxy import ModelUpstream
 from test.live import live_tmp
 
 pytestmark = pytest.mark.skipif(
@@ -164,3 +169,66 @@ def test_interrupt_through_the_client(live_executor):
                 assert "STILL-HERE" in after.output_text
                 await client._harness_objs["codex"].close()
             asyncio.run(main())
+
+
+async def _small_model(seen: list, room: int = 9000) -> int:
+    """A Responses server whose model takes ``room`` characters of conversation more than
+    the first request's, and refuses a longer one the way a LAN engine does. Its port."""
+    limit: list[int] = []
+
+    async def responses(request):
+        body = await request.json()
+        size = len(json.dumps(body["input"]))
+        limit or limit.append(size + room)
+        r = web.StreamResponse(headers={"content-type": "text/event-stream"})
+        await r.prepare(request)
+        if size > limit[0]:
+            seen.append("full")
+            events = [{"type": "error", "code": "server_error", "message": f"prompt length {size // 4} out of range",
+                       "param": None}]
+        else:
+            seen.append("ok")
+            item = {"type": "message", "id": f"msg_{len(seen)}", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": f"ANSWER-{len(seen)} " + "y" * 2500, "annotations": []}]}
+            events = [{"type": "response.output_item.done", "output_index": 0, "item": item},
+                      {"type": "response.completed", "response": {"id": f"r{len(seen)}", "output": [item], "usage": {
+                          "input_tokens": size // 4, "output_tokens": 600, "total_tokens": size // 4 + 600}}}]
+        for e in events:
+            await r.write(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode())
+        await r.write_eof()
+        return r
+    app = web.Application(client_max_size=64 << 20)
+    app.router.add_post("/v1/responses", responses)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    await web.TCPSite(runner, "127.0.0.1", port).start()
+    return port
+
+
+def test_a_full_context_is_compacted_and_the_message_asked_again(live_executor):
+    """A conversation outgrows a model with a small context: the turn that didn't fit is
+    answered all the same, by the same session, once Codex compacted it."""
+    seen: list[str] = []
+    loop = asyncio.new_event_loop()
+    port = loop.run_until_complete(_small_model(seen))
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+
+    async def test(harness, cwd):
+        sid = None
+        for i in range(8):
+            events = await _turn(harness, cwd, f"Question {i}.", resume=sid)
+            assert events[-1].kind == "result" and not events[-1].is_error, (seen, _texts(events))
+            assert sid in (None, events[-1].session_id)
+            sid = events[-1].session_id
+            if "full" in seen:
+                break
+        assert "full" in seen and seen[-1] == "ok", seen
+        assert "ANSWER" in events[-1].text and harness._live[sid].alive
+    try:
+        _sandboxed(live_executor, test, upstream=ModelUpstream(f"http://127.0.0.1:{port}/v1", name="test"),
+                   model="test-model", config={"web_search": "disabled", "features": {"multi_agent": False}})
+    finally:
+        loop.call_soon_threadsafe(loop.stop)

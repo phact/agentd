@@ -15,7 +15,7 @@ import pytest
 os.environ.setdefault("AGENTD_LOG_DIR", tempfile.mkdtemp(prefix="agentd-test-logs-"))
 
 from agentd.harness import claude_project_dirname  # noqa: E402
-from agentd.harness.chat import HarnessConversations, render_history, run_turn, split_messages  # noqa: E402
+from agentd.harness.chat import HarnessConversations, recent, render_history, run_turn, split_messages  # noqa: E402
 from agentd.harness.events import HarnessEvent  # noqa: E402
 from test.live import live, live_tmp  # noqa: E402
 
@@ -50,6 +50,17 @@ def test_split_and_render():
     assert "[assistant]\nhello" in render_history(history)
     with pytest.raises(ValueError):
         split_messages([{"role": "assistant", "content": "x"}])
+
+
+def test_a_long_history_is_seeded_from_its_end():
+    history = [("user", "a" * 40), ("assistant", "b" * 40), ("user", "c" * 40), ("assistant", "d" * 40)]
+    assert recent(history) == (history, 0)
+    assert recent(history, 100) == (history[2:], 2)
+    kept, left_out = recent(history, 10)   # the last one alone is too long: its end
+    assert left_out == 3 and kept == [("assistant", "[…] " + "d" * 10)]
+    assert recent(history, 0) == ([], 4)
+    seeded = render_history(*recent(history, 100))
+    assert "(2 earlier messages aren't shown.)" in seeded and "aaaa" not in seeded and "[user]\n" + "c" * 40 in seeded
 
 
 def test_resumes_native_session_when_history_matches():

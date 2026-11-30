@@ -17,6 +17,9 @@ MODEL = "claude-haiku-4-5"
 BACKGROUND = ("Use the Bash tool with run_in_background set to true to run `sleep {secs}; echo FALCON-9`. "
               "Don't wait for it: reply just STARTED. When it finishes, reply with its output.")
 SLOW = "Use the Bash tool (not in the background) to run `sleep {secs}`, then reply DONE."
+MOVED = ("Use the Bash tool (not in the background) to run `sleep {secs}; echo FALCON-9`. If the tool returns "
+         "before the command ended, don't wait for it or run anything else: reply just MOVED. When it "
+         "finishes, reply with its output.")
 
 
 def _sandboxed(live_executor, test, **harness_kw):
@@ -162,6 +165,31 @@ def test_interrupt_stops_the_turn_not_background_tasks(live_executor):
         assert "AGAIN" in _texts(after) and harness._live[sid] is proc, "the process stays"
         turn = await _first(got)
         assert "FALCON-9" in _texts([e async for e in turn.events()]), "the background task ran on"
+    _sandboxed(live_executor, test)
+
+
+def test_to_background_lets_the_turn_go_on(live_executor):
+    async def test(harness, cwd):
+        got: list[LiveTurn] = []
+        harness.on_unprompted = got.append
+        assert not await harness.to_background(), "nothing is running"
+        events = []
+
+        async def slow():
+            async for e in harness.run(MOVED.format(secs=90), cwd=cwd, model=MODEL):
+                events.append(e)
+        slow_task = asyncio.ensure_future(slow())
+        for _ in range(600):
+            if any(e.kind == "tool_use" for e in events):
+                break
+            await asyncio.sleep(0.1)
+        await asyncio.sleep(5)
+        assert await harness.to_background()
+        await asyncio.wait_for(slow_task, 40)  # well before the command's end
+        assert events[-1].kind == "result" and not events[-1].is_error
+        assert "background" in " ".join(str(e.data) for e in events if e.kind == "tool_result")
+        turn = await _first(got)
+        assert "FALCON-9" in _texts([e async for e in turn.events()]), "the command ran on, and she heard"
     _sandboxed(live_executor, test)
 
 

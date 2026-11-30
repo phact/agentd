@@ -400,8 +400,9 @@ def default_openai_upstream() -> tuple[str, Credentials, tuple[str, ...]]:
 def _flatten_namespaces(body: dict) -> dict[str, tuple[str, str]]:
     """List a Responses request's ``namespace`` tools (Codex groups MCP tools, and some
     of its own, that way) as plain function tools named ``<namespace>__<name>``, and
-    rename earlier calls in ``input`` to match, in place. Returns flat name ->
-    (namespace, name), for :class:`_RestoreNamespaces`."""
+    rename earlier calls in ``input`` to match, in place. A request with no tools (Codex's
+    compaction) loses its ``tool_choice``, which some servers refuse then. Returns flat
+    name -> (namespace, name), for :class:`_RestoreNamespaces`."""
     names: dict[str, tuple[str, str]] = {}
     if isinstance(body.get("tools"), list):
         tools = []
@@ -414,6 +415,8 @@ def _flatten_namespaces(body: dict) -> dict[str, tuple[str, str]]:
                 names[flat] = (tool["name"], sub["name"])
                 tools.append(dict(sub, name=flat, description=sub.get("description") or tool.get("description", "")))
         body["tools"] = tools
+    if not body.get("tools"):
+        body.pop("tool_choice", None)
     if isinstance(body.get("input"), list):
         for item in body["input"]:
             if isinstance(item, dict) and item.get("type") == "function_call" and item.get("namespace"):
@@ -421,6 +424,20 @@ def _flatten_namespaces(body: dict) -> dict[str, tuple[str, str]]:
                 item["name"] = flat = f"{ns}__{name}"
                 names[flat] = (ns, name)
     return names
+
+
+# How a model server says a prompt doesn't fit its context (OpenAI's code, vLLM, llama.cpp,
+# "prompt length N out of range").
+_CONTEXT_FULL = re.compile(r"context_length_exceeded|context (length|window|size)|prompt length \d+ out of range"
+                           r"|prompt is too long", re.I)
+
+
+def _failure(code: Any, message: Any) -> dict:
+    """A Responses ``error`` for an upstream's refusal: ``context_length_exceeded``, the code
+    Codex takes as a full context (it can compact then), when that's what ``message`` says."""
+    message = str(message or "")[:2000]
+    return {"code": "context_length_exceeded" if _CONTEXT_FULL.search(message) else code or "upstream_error",
+            "message": message}
 
 
 def _restore_call(item: Any, names: dict[str, tuple[str, str]]) -> Any:
@@ -432,7 +449,9 @@ def _restore_call(item: Any, names: dict[str, tuple[str, str]]) -> Any:
 
 class _RestoreNamespaces:
     """Puts the namespace back on function calls in a Responses reply, whether
-    streamed (server-sent events, fed as they arrive) or one JSON body."""
+    streamed (server-sent events, fed as they arrive) or one JSON body. A streamed
+    ``error`` event becomes ``response.failed``, the one failure Codex reads (an ``error``
+    event it takes for a dropped stream, and asks again)."""
 
     def __init__(self, names: dict[str, tuple[str, str]]):
         self.names = names
@@ -473,6 +492,11 @@ class _RestoreNamespaces:
                     data = json.loads(line[5:])
                 except ValueError:
                     continue
+                if isinstance(data, dict) and data.get("type") == "error":
+                    failed = {"type": "response.failed", "response": {
+                        "id": f"resp_agentd_{os.urandom(8).hex()}", "object": "response", "status": "failed",
+                        "error": _failure(data.get("code"), data.get("message"))}}
+                    return b"event: response.failed\ndata: " + json.dumps(failed).encode()
                 if isinstance(data, dict):
                     lines[i] = b"data: " + json.dumps(self.fix(data)).encode()
         return b"\n".join(lines)
@@ -586,7 +610,7 @@ class ModelProxy:
 
         def error(e: BaseException) -> tuple[int, dict]:
             status = getattr(e, "status_code", None) or 502
-            return status, {"code": "upstream_error", "message": f"{type(e).__name__}: {e}"[:2000]}
+            return status, _failure("upstream_error", f"{type(e).__name__}: {e}")
 
         if not streaming:
             try:
@@ -658,9 +682,9 @@ class ModelProxy:
                 parsed = json.loads(body)
             except ValueError:
                 parsed = None
-            if isinstance(parsed, dict) and (names := _flatten_namespaces(parsed)):
+            if isinstance(parsed, dict):
+                restore = _RestoreNamespaces(_flatten_namespaces(parsed))
                 body = json.dumps(parsed).encode()
-                restore = _RestoreNamespaces(names)
                 headers.pop("accept-encoding", None)  # the reply is rewritten, so it must come plain
         url = self.upstream + str(request.rel_url)
         logger.info("model proxy: %s %s", request.method, path)

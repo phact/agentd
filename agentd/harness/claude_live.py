@@ -84,6 +84,11 @@ class ClaudeProcess(LiveSession):
         response = await self._control({"subtype": "interrupt"})
         return response is not None and response.get("subtype") == "success"
 
+    async def _to_background(self) -> bool:
+        # Ctrl+B in the terminal: each blocking tool call returns "running in the background".
+        response = await self._control({"subtype": "background_tasks"})
+        return response is not None and response.get("subtype") == "success"
+
     async def _set_model(self, model: str) -> bool:
         response = await self._control({"subtype": "set_model", "model": model})
         if response is not None and response.get("subtype") == "success":

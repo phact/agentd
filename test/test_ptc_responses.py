@@ -121,6 +121,30 @@ def test_switching_between_ptc_and_a_harness_keeps_the_history():
                                 ("user", "and again?")]
 
 
+def test_a_long_conversation_is_replayed_from_its_end():
+    client = Client()
+    old = [{"role": "system", "content": "be brief"}]
+    for i in range(6):
+        old += [{"role": "user", "content": f"question {i} " + "q" * 90}]
+        if i < 5:
+            old += [{"role": "assistant", "content": f"answer {i} " + "a" * 90}]
+    hr._remember(client, "resp_long", "claude-code", "sess-1", old, "answer 5 " + "a" * 90)
+    model = FakeModel("fine")
+    r = ptc_call(client, model, "and now?", previous_response_id="resp_long", history_chars=350)
+    sent = model.calls[0]
+    assert "history_chars" not in sent["kwargs"]
+    assert [m["role"] for m in sent["input"]] == ["system", "user", "assistant", "user"]
+    assert sent["input"][0]["content"].startswith("be brief")
+    assert sent["input"][1]["content"].startswith("[10 earlier messages of this conversation aren't shown]\n\nquestion 5 ")
+    assert sent["input"][2]["content"].startswith("answer 5 ") and sent["input"][3]["content"] == "and now?"
+    # What's kept on disk is still all of it, for a harness or model with room for it.
+    assert len(hr._load(client, r.id)["messages"]) == len(old) + 3
+
+    model = FakeModel("fine")
+    ptc_call(client, model, "and now?", previous_response_id="resp_long")
+    assert len(model.calls[0]["input"]) == len(old) + 2, "it fits: all of it"
+
+
 def test_unknown_previous_response_id_goes_to_the_provider():
     client = Client()
     model = FakeModel("ok")
@@ -226,3 +250,20 @@ def test_interrupt_stops_a_run_and_its_fence():
 
 async def _drain(stream):
     return [e async for e in stream]
+
+
+def test_a_long_tool_list_has_first_sentences():
+    def tool(desc):
+        return {"function": {"description": desc, "parameters": {
+            "type": "object", "properties": {"what": {"type": "string"}}, "required": ["what"]}}}
+
+    few = {"share": tool("Share a thing with someone\n(by name). Only when asked.\n\nwhat: the thing.")}
+    assert "- `share(what: str)` - Share a thing with someone\n(by name). Only when asked.\n\nwhat: the thing." \
+        in ptc.generate_tool_manifest(few)
+
+    many = {**few, **{f"tool_{i}": tool("Does a thing. " + "More about it. " * 40) for i in range(60)}}
+    listed = ptc.generate_tool_manifest(many)
+    assert "- `share(what: str)` - Share a thing with someone (by name).\n" in listed
+    assert "- `tool_3(what: str)` - Does a thing.\n" in listed and "More about it" not in listed
+    assert "help(NAME)" in listed and len(listed) < 4000
+    assert ptc._first_sentence("x" * 300).endswith("…") and len(ptc._first_sentence("x" * 300)) == 160

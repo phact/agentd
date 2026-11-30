@@ -258,10 +258,23 @@ def _parse_skill_frontmatter(skill_md_path: Path) -> dict | None:
         return None
 
 
+# A tool list longer than this (characters) has each tool's first sentence only: many
+# tools' whole descriptions don't leave a small model's context room for anything else.
+MANIFEST_CHARS = 20_000
+
+
+def _first_sentence(desc: str, most: int = 160) -> str:
+    text = ' '.join(desc.split('\n\n')[0].split())
+    m = re.match(r'(.+?[.!?])(?:\s|$)', text)
+    text = m.group(1) if m else text
+    return text if len(text) <= most else text[:most - 1].rstrip() + '…'
+
+
 def generate_tool_manifest(all_tools: dict[str, dict], skills_dir: Path = None) -> str:
     """Generate a compact tool manifest for system prompt injection.
 
-    Scans skills_dir for all skills (SKILL.md) and lists all tool functions.
+    Scans skills_dir for all skills (SKILL.md) and lists all tool functions: with their
+    whole descriptions, or over MANIFEST_CHARS their first sentences.
     """
     lines = []
 
@@ -304,11 +317,7 @@ def generate_tool_manifest(all_tools: dict[str, dict], skills_dir: Path = None) 
 
     # List all tool functions (from MCP servers and @tool)
     if all_tools:
-        lines.append("")
-        lines.append("## Available Tools")
-        lines.append("")
-        lines.append("Import: `from lib.tools import <name>`")
-        lines.append("")
+        tools = []
         for name, schema in all_tools.items():
             if 'function' in schema:
                 fn = schema['function']
@@ -329,7 +338,13 @@ def generate_tool_manifest(all_tools: dict[str, dict], skills_dir: Path = None) 
                     args.append(f"{param}: {type_hint} = None")
             sig = ", ".join(args)
 
-            lines.append(f"- `{name}({sig})` - {desc}")
+            tools.append((f"- `{name}({sig})` - ", desc))
+        lines += ["", "## Available Tools", "", "Import: `from lib.tools import <name>`", ""]
+        if sum(len(sig) + len(desc) for sig, desc in tools) > MANIFEST_CHARS:
+            lines[-1:] = ["Each is described here by its first sentence. Before you use one, read the rest: "
+                          "`python -c 'from lib.tools import NAME; help(NAME)'`", ""]
+            tools = [(sig, _first_sentence(desc)) for sig, desc in tools]
+        lines += [sig + desc for sig, desc in tools]
 
     if not lines:
         return ""
@@ -2163,6 +2178,8 @@ def _ptc_conversation(client_obj, input_data, kwargs: dict):
     """(input, kwargs, conversation to record or None) for a PTC Responses call."""
     from agentd.harness import responses as hr
 
+    chars = kwargs.get("history_chars")
+    kwargs = {k: v for k, v in kwargs.items() if k != "history_chars"}
     previous = kwargs.get("previous_response_id")
     if previous and hr._load(client_obj, previous) is None:
         return input_data, kwargs, None  # not ours: the provider's own state
@@ -2173,7 +2190,25 @@ def _ptc_conversation(client_obj, input_data, kwargs: dict):
             raise
         return input_data, kwargs, None  # non-message input items: pass through, unrecorded
     rest = {k: v for k, v in kwargs.items() if k not in ("previous_response_id", "instructions")}
-    return [dict(m) for m in messages], rest, messages
+    return _recent_input(messages, chars), rest, messages
+
+
+def _recent_input(messages: list[dict], chars: int | None) -> list[dict]:
+    """``messages`` as a model's input: all of them when the ones before the last fit in
+    ``chars`` characters (agentd.harness.chat.HISTORY_CHARS); otherwise the system ones,
+    the end of the rest from a user message on, saying how many aren't shown, and the last."""
+    from agentd.harness.chat import recent
+
+    system = [dict(m) for m in messages if m["role"] in ("system", "developer")]
+    history = [(m["role"], m["content"]) for m in messages[:-1] if m["role"] not in ("system", "developer")]
+    kept, left_out = recent(history, chars)
+    if not left_out:
+        return [dict(m) for m in messages]
+    while kept and kept[0][0] != "user":
+        kept, left_out = kept[1:], left_out + 1
+    rest = [{"role": role, "content": content} for role, content in kept] + [dict(messages[-1])]
+    rest[0]["content"] = f"[{left_out} earlier messages of this conversation aren't shown]\n\n{rest[0]['content']}"
+    return system + rest
 
 
 def _response_id(response) -> str | None:

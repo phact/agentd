@@ -59,8 +59,31 @@ def split_messages(messages: list[dict]) -> tuple[str, list[tuple[str, str]], st
     return system, history, _text(messages[-1].get("content"))
 
 
-def render_history(history: list[tuple[str, str]]) -> str:
+# How much of a conversation (characters) is replayed to a harness or model that didn't
+# have it: the rest of a long one wouldn't fit (Codex takes 1 MB of input; a model, its
+# context). ``history_chars=`` on a call says otherwise, for a model with a small context.
+HISTORY_CHARS = 400_000
+
+
+def recent(history: list[tuple[str, str]], chars: int | None = None) -> tuple[list[tuple[str, str]], int]:
+    """(the end of ``history`` that fits in ``chars`` characters, how many messages
+    before it were left out). A last message too long by itself is cut to its end."""
+    room = HISTORY_CHARS if chars is None else max(0, int(chars))
+    kept: list[tuple[str, str]] = []
+    for role, content in reversed(history):
+        if len(content) > room:
+            if not kept and room:
+                kept.append((role, "[…] " + content[-room:]))
+            break
+        kept.append((role, content))
+        room -= len(content)
+    return kept[::-1], len(history) - len(kept)
+
+
+def render_history(history: list[tuple[str, str]], left_out: int = 0) -> str:
     lines = [f"[{role}]\n{content}" for role, content in history]
+    if left_out:
+        lines.insert(0, f"({left_out} earlier messages aren't shown.)")
     return (
         "<conversation_history>\nThe conversation so far (it may have been with a different agent):\n\n"
         + "\n\n".join(lines)
@@ -168,6 +191,7 @@ async def run_turn(
     tool_manifest: str = "",
     streaming: bool = False,
     session_id: str | None = None,
+    history_chars: int | None = None,
 ) -> AsyncIterator[Any]:
     """Run one user turn; yields HarnessEvents, the last being ``result``.
 
@@ -175,7 +199,8 @@ async def run_turn(
     returns as ``agentd.session_id``): only the new user message is sent, and
     the session's transcript is first pulled from the CLI's native path if it
     is newer there, so this works in a fresh sandbox or after a restart.
-    Otherwise the history is matched against recorded runs, or seeded.
+    Otherwise the history is matched against recorded runs, or seeded: the end
+    of it that fits in ``history_chars`` (:data:`HISTORY_CHARS`).
 
     The run is recorded against the reply the caller receives (the final
     result, or all streamed text blocks joined by :data:`TEXT_SEPARATOR`) so
@@ -203,7 +228,7 @@ async def run_turn(
     else:
         resume = conversations.match(harness_name, normalize(messages[:-1]))
     if resume is None and history:
-        prompt = render_history(history) + prompt
+        prompt = render_history(*recent(history, history_chars)) + prompt
 
     clog = create_log(f"harness:{harness_name}", model or "")
     if clog:
@@ -300,6 +325,19 @@ async def interrupt(client_obj: Any, session_id: str | None = None) -> bool:
     runs = getattr(client_obj, "__dict__", {}).get("_ptc_runs") or {}
     ptc = [run.interrupt() for key, run in list(runs.items()) if session_id in (None, key)]
     return any(s is True for s in [*stopped, *ptc])
+
+
+async def to_background(client_obj: Any, session_id: str | None = None) -> bool:
+    """Move what the running turn of a patched client's live sessions (``session_id``'s,
+    else every one it holds) waits on, a command or a subagent, to the background: the turn
+    goes on without it and it's a job (:func:`background`). True if a session took it
+    (Claude Code; the others can't)."""
+    import asyncio
+
+    harnesses = (getattr(client_obj, "_harness_objs", None) or {}).values()
+    moved = await asyncio.gather(*(h.to_background(session_id) for h in harnesses if hasattr(h, "to_background")),
+                                 return_exceptions=True)
+    return any(m is True for m in moved)
 
 
 def background(client_obj: Any, session_id: str | None = None) -> list[dict]:

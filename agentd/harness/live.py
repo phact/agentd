@@ -12,6 +12,10 @@ stream-json``, Codex's ``codex app-server``) works the same way:
   * a turn the agent starts on its own (a background task finished) is an
     **unprompted** turn, handed to ``on_unprompted``;
   * a turn whose reader went away runs to its end;
+  * a turn that failed because the model's context is full (its ``result`` has
+    ``data={"context_full": True}``) is asked again after the session compacted
+    (:meth:`LiveSession.compact`), where the harness doesn't do that by itself (with
+    :data:`AGAIN` before it, if the turn had already used a tool);
   * what the agent runs in the background is a **job** (:meth:`LiveSession.jobs`): its
     record goes to ``on_background`` when it starts and when it ends;
   * a process idle for ``idle`` seconds, with nothing running, is closed; the
@@ -42,6 +46,10 @@ from agentd.harness.events import HarnessEvent
 logger = logging.getLogger(__name__)
 
 READ_SIZE = 64 * 1024
+# Said with a message asked again after a compaction, when its turn had got somewhere.
+AGAIN = ("(Your context filled up partway through answering this, so the conversation so far was summarised. "
+         "Here is my message again: carry on from where you were, and don't repeat anything you already did "
+         "for it.)\n\n")
 
 
 async def _direct(coro):
@@ -173,6 +181,27 @@ class LiveSession:
         return await self.executor.run(self._interrupt())
 
     async def _interrupt(self) -> bool:
+        return False
+
+    async def to_background(self) -> bool:
+        """Move what the running turn waits on (a command, a subagent) to the background:
+        the turn goes on without it, and it's a job (:meth:`jobs`) that says when it ends.
+        False where the harness can't."""
+        if not self.alive:
+            return False
+        return await self.executor.run(self._to_background())
+
+    async def _to_background(self) -> bool:
+        return False
+
+    async def compact(self) -> bool:
+        """Have the agent summarise the conversation so far, to make room in the model's
+        context. False where the harness can't (or does it by itself), or it failed."""
+        if not self.alive:
+            return False
+        return await self.executor.run(self._compact())
+
+    async def _compact(self) -> bool:
         return False
 
     async def set_model(self, model: str) -> bool:
@@ -347,9 +376,19 @@ class LiveHarness:
     async def _run_live(self, session, prompt, *, model, resume, append_system_prompt) -> AsyncIterator[HarnessEvent]:
         self._caller_loop = asyncio.get_running_loop()
         proc = await self._process(session, model=model, resume=resume, append_system_prompt=append_system_prompt)
-        turn = await proc.send(prompt)
-        async for event in turn.events():
-            yield event
+        acted = False
+        for first in (True, False):
+            turn = await proc.send(prompt)
+            async for event in turn.events():
+                if first and event.kind == "result" and (event.data or {}).get("context_full") and await proc.compact():
+                    logger.info("%s: the context was full; compacted session %s", proc.name, proc.session_id)
+                    if acted:
+                        prompt = AGAIN + prompt if isinstance(prompt, str) else [{"type": "text", "text": AGAIN}, *prompt]
+                    break  # there's room now: the message goes again
+                acted = acted or event.kind == "tool_use"
+                yield event
+            else:
+                return
 
     async def _process(self, session, *, model, resume, append_system_prompt) -> LiveSession:
         """The conversation's live session (``resume``'s), else a new one."""
@@ -444,6 +483,16 @@ class LiveHarness:
         stopped = await asyncio.gather(*(p.interrupt() for p in procs if p.alive and p.busy),
                                        return_exceptions=True)
         return any(s is True for s in stopped)
+
+    async def to_background(self, session_id: str | None = None) -> bool:
+        """Move what the running turn of ``session_id``'s live session (default: every one
+        of this harness's) waits on to the background (:meth:`LiveSession.to_background`).
+        True if one took it."""
+        procs = [self._live[session_id]] if session_id in self._live else [] if session_id else \
+            list(set(self._live.values()))
+        moved = await asyncio.gather(*(p.to_background() for p in procs if p.alive and p.busy),
+                                     return_exceptions=True)
+        return any(m is True for m in moved)
 
     async def close(self) -> None:
         """End every live session (their background work too)."""

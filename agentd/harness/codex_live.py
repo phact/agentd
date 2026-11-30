@@ -10,12 +10,16 @@ thread (its id is the native session id, as ``codex exec`` reports it):
                                               a message; sent while a turn runs it steers that
                                               turn instead (the same turn id comes back)
     turn/interrupt {threadId, turnId}         stop the running turn (it ends "interrupted")
+    thread/compact/start {threadId}           summarise the thread so far (a turn of its own, with a
+                                              ``contextCompaction`` item); when it doesn't fit the
+                                              model either, Codex leaves out the oldest of it
 
 What follows are notifications: ``item/started`` and ``item/completed`` for each
 item (a ``userMessage`` item carrying our ``clientUserMessageId`` is where that
 message's turn starts: a steered one is taken up after the running tool, before
 the next model call), ``turn/started``, ``turn/completed`` {turn: {status}}, and
-``error`` (a retry, or the turn's failure). Requests the server makes of us
+``error`` (a retry, or the turn's failure: ``codexErrorInfo`` "contextWindowExceeded" when the model's
+context is full, which the turn's result carries as ``data={"context_full": True}``). Requests the server makes of us
 (approvals, questions for the user) are refused: the VM is the boundary, and
 nobody is there to answer.
 """
@@ -31,6 +35,7 @@ from agentd.harness.live import LiveSession, LiveTurn
 logger = logging.getLogger(__name__)
 
 RPC_TIMEOUT = 60.0  # seconds to wait for a response (thread/resume reads the whole rollout)
+COMPACT_TIMEOUT = 300.0  # seconds a compaction may take (model calls, more of them when it has to leave out the oldest)
 
 
 def _input(prompt: str | list) -> list[dict]:
@@ -99,6 +104,7 @@ class CodexAppServer(LiveSession):
         self._rpc_id = 0
         self._calls: dict[int, asyncio.Future] = {}
         self._said = ""                      # the running turn's last message, for its result
+        self._compacting: asyncio.Future | None = None   # a compaction's turn is running
 
     async def _opened(self) -> None:
         await self._call("initialize", {"clientInfo": {"name": "agentd", "version": "1"},
@@ -131,6 +137,8 @@ class CodexAppServer(LiveSession):
         return reply.get("result") or {}
 
     async def _send(self, prompt: str | list) -> LiveTurn:
+        if self._compacting is not None:  # a message waits for a compaction
+            await asyncio.wait([self._compacting], timeout=COMPACT_TIMEOUT)
         turn = self._new_turn()
         params = {"threadId": self.session_id, "input": _input(prompt), "clientUserMessageId": turn.uuid}
         if self.model:
@@ -154,12 +162,23 @@ class CodexAppServer(LiveSession):
             logger.warning("codex: interrupt failed: %s", e)
             return False
 
+    async def _compact(self) -> bool:
+        self._compacting = asyncio.get_running_loop().create_future()
+        try:
+            await self._call("thread/compact/start", {"threadId": self.session_id})
+            return await asyncio.wait_for(self._compacting, COMPACT_TIMEOUT)
+        except (RuntimeError, asyncio.TimeoutError) as e:
+            logger.warning("codex: compaction failed: %s", e)
+            return False
+        finally:
+            self._compacting = None
+
     async def _set_model(self, model: str) -> bool:
         self.model = model  # each turn/start names it
         return True
 
     def _closed(self) -> None:
-        for fut in self._calls.values():
+        for fut in (*self._calls.values(), *([self._compacting] if self._compacting else [])):
             if not fut.done():
                 fut.set_result(None)
 
@@ -177,6 +196,10 @@ class CodexAppServer(LiveSession):
             return
         if params.get("threadId") not in (None, self.session_id):
             return  # another thread's (a sub-agent's)
+        if self._compacting is not None and self._current is None:  # the compaction's own turn
+            if method == "turn/completed" and not self._compacting.done():
+                self._compacting.set_result((params.get("turn") or {}).get("status") == "completed")
+            return
         if method == "turn/started":
             self.turn_id = (params.get("turn") or {}).get("id") or self.turn_id
             self._said = ""
@@ -211,7 +234,9 @@ class CodexAppServer(LiveSession):
                                      is_error=True, data={"interrupted": True})
             else:
                 event = HarnessEvent("result", text=err.get("message") or f"codex turn {status}",
-                                     session_id=self.session_id, is_error=True)
+                                     session_id=self.session_id, is_error=True,
+                                     data={"context_full": True} if err.get("codexErrorInfo") == "contextWindowExceeded"
+                                     else None)
             self._finish(event)
             if self.turn_id == t.get("id"):
                 self.turn_id = None

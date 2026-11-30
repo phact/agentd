@@ -172,7 +172,7 @@ async def handle_response(
     _turn = run_turn(
         harness_name=harness_name, harness=harness, conversations=conversations,
         model=model, messages=messages, cwd=cwd, tool_manifest=manifest,
-        session_id=kwargs.get("session_id") or resume,
+        session_id=kwargs.get("session_id") or resume, history_chars=kwargs.get("history_chars"),
     )
     async with aclosing(_turn):
         async for event in _turn:
@@ -215,7 +215,7 @@ async def stream_response(
     _turn = run_turn(
         harness_name=harness_name, harness=harness, conversations=conversations,
         model=model, messages=messages, cwd=cwd, tool_manifest=manifest, streaming=True,
-        session_id=kwargs.get("session_id") or resume,
+        session_id=kwargs.get("session_id") or resume, history_chars=kwargs.get("history_chars"),
     )
 
     def done(response_id, final, text):
