@@ -79,9 +79,28 @@ skills/
     SKILL.md
     scripts/
       calculate_example.py
+  play-house/           # A host function that is a skill of its own (below)
+    SKILL.md
+    scripts/
+      play_house.py     # calls it: `skills run play-house play_house.py --playlist "Dinner"`
 ```
 
 The `skills` CLI is on the sandbox's `PATH`; every harness discovers tools the same way.
+
+A host function gets a folder of its own, rather than a place in `local`, when it says so:
+
+```python
+def play_house(playlist: str, shuffle: bool = True) -> dict: ...
+play_house.skill = {"name": "play-house",             # the folder (default: the function's name)
+                    "description": "...",             # SKILL.md's (default: the function's)
+                    "notes": "It asks the user each time.",   # more for SKILL.md
+                    "files": {"approved/run.py": "..."}}      # more to read in the folder
+```
+
+`SKILL.md` has its parameters; `scripts/<function>.py` takes them as options, calls the
+function through the bridge and prints what it returned. Both are written from the host
+each turn, and the folder goes when the function does (what else was put in it stays). A
+folder of that name that isn't the host's is left alone, and the function stays in `local`.
 
 ## MCP Bridge
 
@@ -92,6 +111,11 @@ MCP servers and `@tool` functions run on the host, behind an HTTP bridge on a ho
 def read_file(path: str) -> dict:
     return _call("read_file", path=path)  # POST /call/read_file over $MCP_BRIDGE_SOCKET
 ```
+
+The model's system prompt lists every tool: its signature and its description. A list over
+20,000 characters (`agentd.ptc.MANIFEST_CHARS`) has each tool's first sentence instead, and
+says how to read the rest (`help()` on the binding, which has the whole description), so that
+many tools leave a model with a small context room to work.
 
 ## PTC with MCP Servers
 

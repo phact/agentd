@@ -10,6 +10,7 @@ The LLM discovers available tools by exploring the ./skills/ directory.
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -1068,6 +1069,11 @@ def _setup_skill_dir(skill_dir: Path, skill_name: str, tools: dict[str, dict], d
     for tool_name, schema in tools.items():
         script_file = scripts_dir / f'{tool_name}_example.py'
         script_file.write_text(generate_example_file(tool_name, schema))
+    for stale in scripts_dir.glob('*_example.py'):  # the example of a tool that's gone (renamed, removed)
+        gone = stale.name[:-len('_example.py')]
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            if gone not in tools and stale.read_text().startswith(f'"""Example: {gone}\n'):
+                stale.unlink()
 
     # Generate SKILL.md with frontmatter
     skill_md = generate_skill_md(
@@ -1076,6 +1082,162 @@ def _setup_skill_dir(skill_dir: Path, skill_name: str, tools: dict[str, dict], d
         list(tools.keys())
     )
     (skill_dir / 'SKILL.md').write_text(skill_md)
+
+
+HOST_SKILL_MARK = '.host-skill'  # in a skill folder made for one host tool: the files written there
+_HOST_SKILL_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,60}')
+_ARG_TYPES = {'string': 'str', 'integer': 'int', 'number': 'float', 'array': 'json.loads', 'object': 'json.loads'}
+
+
+def _function_schema(schema: dict) -> dict:
+    return schema['function'] if 'function' in schema else schema
+
+
+def generate_host_skill_script(tool_name: str, schema: dict) -> str:
+    """The script of a host tool that is a skill of its own: its parameters as options,
+    the call, what it returned (exit 1 when that's an error)."""
+    fn = _function_schema(schema)
+    params = fn.get('parameters', {}).get('properties', {})
+    required = fn.get('parameters', {}).get('required', [])
+    options = []
+    for name, info in params.items():
+        help_text = ' '.join(str(info.get('description', '')).split())
+        if 'default' in info:
+            help_text = f"{help_text} (default: {info['default']})".strip()
+        help_text = help_text.replace('%', '%%')  # argparse formats its help
+        flag = '--' + name.replace('_', '-')
+        if info.get('type') == 'boolean':
+            how = 'action=argparse.BooleanOptionalAction'
+        else:
+            how = f"type={_ARG_TYPES.get(info.get('type'), 'str')}"
+            if info.get('enum'):
+                how += f", choices={list(info['enum'])!r}"
+            if name in required:
+                how += ', required=True'
+        options.append(f"parser.add_argument({flag!r}, dest={name!r}, {how}, help={help_text!r})")
+    first = (str(fn.get('description', '')).strip().splitlines() or [f'Call {tool_name}.'])[0]
+    return f'''"""{first.replace(chr(92), "").replace('"""', "'")}
+
+Runs on the host: this script only calls it (lib.tools.{tool_name}).
+"""
+import argparse
+import json
+import sys
+
+from lib.tools import {tool_name}
+
+parser = argparse.ArgumentParser(description={first.replace('%', '%%')!r})
+{chr(10).join(options)}
+args = {{k: v for k, v in vars(parser.parse_args()).items() if v is not None}}
+out = {tool_name}(**args)
+print(out if isinstance(out, str) else json.dumps(out, indent=1, ensure_ascii=False, default=str))
+sys.exit(1 if isinstance(out, dict) and out.get("error") else 0)
+'''
+
+
+def generate_host_skill_md(name: str, tool_name: str, schema: dict, skill: dict) -> str:
+    """SKILL.md of a host tool that is a skill of its own."""
+    fn = _function_schema(schema)
+    params = fn.get('parameters', {}).get('properties', {})
+    required = fn.get('parameters', {}).get('required', [])
+    description = str(skill.get('description') or fn.get('description') or f'Runs {tool_name} on the host.').strip()
+    lines, example = [], []
+    for key, info in params.items():
+        flag = '--' + key.replace('_', '-')
+        about = [str(info.get('type', 'string')), 'required' if key in required else
+                 (f"default {info['default']}" if 'default' in info else 'optional')]
+        about += [f"one of {', '.join(map(str, info['enum']))}"] if info.get('enum') else []
+        about += [f"{word} {info[limit]}" for limit, word in (('minimum', 'at least'), ('maximum', 'at most')) if limit in info]
+        said = ' '.join(str(info.get('description', '')).split())
+        lines.append(f"- `{flag}` ({', '.join(about)}){': ' + said if said else ''}")
+        if key in required:
+            example.append(flag if info.get('type') == 'boolean' else
+                           f'{flag} "..."' if info.get('type', 'string') == 'string' else f'{flag} 1')
+    notes = str(skill.get('notes') or '').strip()
+    return f'''---
+name: {name}
+description: {json.dumps(' '.join(description.split()).replace('---', '--'), ensure_ascii=False)}
+---
+
+# {name}
+
+{description}
+
+## Usage
+
+```bash
+{' '.join(['skills run', name, tool_name + '.py', *example])}
+```
+
+{chr(10).join(lines) if lines else 'No parameters.'}
+
+From Python (`skills exec`, or a script of yours): `from lib.tools import {tool_name}`.
+
+It runs on the host. `scripts/{tool_name}.py` only calls it, and the files in this folder are
+read-only, written again from the host: changing them changes nothing.
+{chr(10) + notes + chr(10) if notes else ''}'''
+
+
+def _write_if_changed(path: Path, text: str) -> None:
+    """``text`` at ``path``, read-only: it's the host's to write, and an edit made in the
+    sandbox fails rather than lasting until the next time it's written."""
+    if not path.exists() or path.read_text() != text:
+        path.unlink(missing_ok=True)  # read-only since it was written
+        path.write_text(text)
+    if path.stat().st_mode & 0o777 != 0o444:
+        path.chmod(0o444)
+
+
+def _setup_host_skill(skills_dir: Path, tool_name: str, schema: dict, skill: dict) -> str | None:
+    """A host tool whose function says it's a skill of its own (``fn.skill``: ``name``, the
+    folder; ``description`` and ``notes`` for its SKILL.md; ``files``, more to read there,
+    text by relative path; all optional) gets ``skills/<name>/``: SKILL.md and
+    ``scripts/<tool>.py``, which calls it with its parameters as options. Returns the
+    folder's name, or None when it can't have one (the name is taken by a folder that isn't
+    a host skill's: the tool stays in ``local``)."""
+    name = str(skill.get('name') or tool_name)
+    skill_dir = skills_dir / name
+    if not _HOST_SKILL_NAME.fullmatch(name) or name in ('lib', 'local') or (
+            skill_dir.exists() and not (skill_dir / HOST_SKILL_MARK).is_file()):
+        logger.warning(f"skills/{name} isn't free for the host tool {tool_name}: it stays in skills/local")
+        return None
+    files = {rel: text for rel, text in (skill.get('files') or {}).items()
+             if isinstance(text, str) and not Path(rel).is_absolute() and '..' not in Path(rel).parts
+             and Path(rel).parts[:1] not in ((), ('scripts',), (HOST_SKILL_MARK,))}
+    files |= {'SKILL.md': generate_host_skill_md(name, tool_name, schema, skill),
+              f'scripts/{tool_name}.py': generate_host_skill_script(tool_name, schema)}
+    try:
+        was = set(json.loads((skill_dir / HOST_SKILL_MARK).read_text()).get('files') or [])
+    except (OSError, ValueError, AttributeError):
+        was = set()
+    for rel in was - set(files):  # written before, not now
+        if isinstance(rel, str) and not Path(rel).is_absolute() and '..' not in Path(rel).parts:
+            (skill_dir / rel).unlink(missing_ok=True)
+    for rel, text in files.items():
+        (skill_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+        _write_if_changed(skill_dir / rel, text)
+    _write_if_changed(skill_dir / HOST_SKILL_MARK, json.dumps({'tool': tool_name, 'files': sorted(files)}))
+    (skills_dir / 'local' / 'scripts' / f'{tool_name}_example.py').unlink(missing_ok=True)  # from before it had its own
+    return name
+
+
+def _clear_host_skills(skills_dir: Path, keep: set[str]) -> None:
+    """Take away the folders of host skills that are no more (``keep``: the ones there are):
+    the files written for them, and the folder when nothing else is in it."""
+    for entry in skills_dir.iterdir():
+        mark = entry / HOST_SKILL_MARK
+        if entry.name in keep or not mark.is_file():
+            continue
+        try:
+            files = json.loads(mark.read_text()).get('files') or []
+        except (OSError, ValueError, AttributeError):
+            files = []
+        for rel in [f for f in files if isinstance(f, str) and '..' not in Path(f).parts and not Path(f).is_absolute()]:
+            (entry / rel).unlink(missing_ok=True)
+        mark.unlink(missing_ok=True)
+        for folder in sorted((d for d in entry.rglob('*') if d.is_dir()), reverse=True) + [entry]:
+            with contextlib.suppress(OSError):
+                folder.rmdir()  # only when it's empty
 
 
 def _setup_shared_lib(skills_dir: Path, all_tools: dict[str, dict]):
@@ -1260,15 +1422,22 @@ async def setup_skills_directory(
     tools = getattr(executor, 'tools', None)
     tools = tools if tools is not None else GLOBAL_TOOLS
     bridge.local_tools = {}
+    host_skills = set()  # the tools that are a skill of their own (fn.skill): a folder each
     if tools.schemas:
         local_tools = {}
         for name, schema in tools.schemas.items():
-            local_tools[name] = schema
             all_tools[name] = schema  # Add to shared tools
             bridge.register_local_tool(name, tools.functions[name])
+            skill = getattr(tools.functions[name], 'skill', None)
+            own = _setup_host_skill(skills_dir, name, schema, skill) if isinstance(skill, dict) else None
+            if own:
+                host_skills.add(own)
+            else:
+                local_tools[name] = schema
 
         if local_tools:
             skill_configs.append(('local', local_tools, 'Locally registered Python tools'))
+    _clear_host_skills(skills_dir, host_skills)
 
     # 3) Create shared lib/ with ALL tools
     if all_tools:
