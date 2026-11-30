@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build agentd's wheels from the release workflow's binary artifacts
 # (ARTIFACTS/bin-darwin, bin-linux-x86_64, bin-linux-aarch64):
-#   macosx_14_0_arm64       darwin binaries + linux-aarch64 ones (for Colima)
+#   macosx_15_0_arm64       darwin binaries + linux-aarch64 ones (for Colima)
 #   manylinux_2_28_x86_64   linux-x86_64
 #   manylinux_2_28_aarch64  linux-aarch64
 #   py3-none-any + sdist    no binaries
@@ -28,7 +28,7 @@ PY
 }
 
 export ARTIFACTS="$artifacts"
-wheel macosx_14_0_arm64 darwin linux-aarch64
+wheel macosx_15_0_arm64 darwin linux-aarch64
 wheel manylinux_2_28_x86_64 linux-x86_64
 wheel manylinux_2_28_aarch64 linux-aarch64
 rm -rf "$bin"

@@ -23,7 +23,7 @@ jobs:
           path: agentd/sandbox/bin/
 
   macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
       - run: |
@@ -62,7 +62,7 @@ jobs:
         include:
           - {runner: ubuntu-24.04, wheel: "*manylinux_2_28_x86_64.whl"}
           - {runner: ubuntu-24.04-arm, wheel: "*manylinux_2_28_aarch64.whl"}
-          - {runner: macos-14, wheel: "*macosx_14_0_arm64.whl"}
+          - {runner: macos-15, wheel: "*macosx_15_0_arm64.whl"}
           - {runner: ubuntu-24.04, wheel: "*py3-none-any.whl"}
     runs-on: ${{ matrix.runner }}
     steps:

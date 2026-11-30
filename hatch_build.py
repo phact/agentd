@@ -1,4 +1,4 @@
-"""Platform wheels: with AGENTD_WHEEL_PLATFORM set (e.g. macosx_14_0_arm64), the
+"""Platform wheels: with AGENTD_WHEEL_PLATFORM set (e.g. macosx_15_0_arm64), the
 wheel carries agentd/sandbox/bin (prebuilt by scripts/build-binaries.sh) and
 that platform tag. Without it, a pure-Python wheel with no binaries."""
 import os
