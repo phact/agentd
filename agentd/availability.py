@@ -199,7 +199,13 @@ def _image_target(executor) -> tuple[str, str, str | None]:
             from agentd.sandbox import colima
 
             return "krun-colima", colima.vm_rootfs("agents"), colima.PROFILE
+        if choice == "sbx":
+            from agentd.sandbox import sbx
+
+            return "sbx", sbx.default_template() or "", None
         return "docker", ex.DEFAULT_IMAGE, None
+    if getattr(executor, "backend", "") == "sbx":
+        return "sbx", getattr(executor, "sbx_template", None) or "", None
     if getattr(executor, "backend", "") == "docker":
         return "docker", executor.image, None
     if getattr(executor, "colima", None):
@@ -217,6 +223,17 @@ def _clis_in_image(backend: str, location: str, profile: str | None, refresh: bo
     try:
         if backend == "none":
             return "no sandbox is set up (see `agentd-sandbox status`)"
+        if backend == "sbx":
+            # What `agentd-sandbox sbx setup` recorded: no sandbox is booted to look.
+            from agentd.sandbox import sbx
+
+            if not location:
+                return "no sbx template with the harness CLIs (run `agentd-sandbox sbx setup`)"
+            record = sbx.load_templates()["templates"].get(location)
+            if record is None:
+                return (f"sbx template {location} was not built by `agentd-sandbox sbx setup`, "
+                        "so its harness CLIs are unknown")
+            return set(record.get("harnesses", {}))
         if backend == "krun":
             root = Path(location)
             if not (root / "usr").is_dir():

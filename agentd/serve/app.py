@@ -69,10 +69,24 @@ class Server:
         self.store = Store(config.dir)
         self.approvals = config.make_approvals()
         self.pool = pool or SandboxPool(config, self.approvals)
+        self.pool.on_recycle = self._recycle
+        self.sbx_approvals = None            # agentd.serve.sbx_approvals.SbxApprovalBridge, set by start()
         self.turns = Turns()
         self.running: dict[str, Turn] = {}   # session id -> its running turn
         self.schedules = None                # agentd.serve.schedules.Scheduler, set by start()
         self._runners: list[web.AppRunner] = []
+
+    async def _recycle(self, entry) -> None:
+        """A sandbox reached ``max_lifetime``: fail the turns running in it."""
+        hours = self.config.max_lifetime / 3600
+        turns = [turn for sid, turn in list(self.running.items())
+                 if (s := self.store.get(sid)) is not None
+                 and (s.workspace, s.image) == (str(entry.workspace), entry.image)]
+        for turn in turns:
+            turn.cancel("sandbox_recycled", f"the sandbox reached its {hours:g} h limit and was stopped; "
+                                            "send the turn again to continue in a fresh sandbox")
+        for turn in turns:
+            await turn.done.wait()
 
     # ------------------------------------------------------------------ #
     # Permissions
@@ -583,6 +597,11 @@ class Server:
             os.chmod(path, 0o600)
             self._runners.append(runner)
         self.pool.start()
+        if self.approvals is not None and self.config.sandbox.get("backend") == "sbx":
+            from agentd.serve.sbx_approvals import SbxApprovalBridge
+
+            self.sbx_approvals = SbxApprovalBridge(self.approvals, self.pool.sbx_sandboxes)
+            self.sbx_approvals.start()
         self.schedules = Scheduler(self)
         self.schedules.start()
         logger.info("agentd serve: listening on %s (local) and %s (peers)",
@@ -591,6 +610,8 @@ class Server:
     async def stop(self) -> None:
         if self.schedules is not None:
             self.schedules.stop()
+        if self.sbx_approvals is not None:
+            self.sbx_approvals.stop()
         for turn in list(self.running.values()):
             turn.cancel()
         for turn in list(self.running.values()):

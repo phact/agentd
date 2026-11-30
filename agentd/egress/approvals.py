@@ -88,7 +88,7 @@ def site_entry(details: dict[str, Any]) -> str:
 @dataclass
 class Approval:
     id: str
-    kind: str  # connect | secret | serve | unlock | device | browser | browser_login | browser_site | browser_host | browser_login_retry | browser_human | flipper
+    kind: str  # connect | secret | serve | unlock | sbx_network | device | browser | browser_login | browser_site | browser_host | browser_login_retry | browser_human | flipper
     session: str
     details: dict[str, Any]
     reason: str = ""
@@ -133,6 +133,7 @@ class Approvals:
         self.items: dict[str, Approval] = {}
         self._waiters: dict[str, asyncio.Future] = {}
         self._holding: dict[str, int] = {}  # approval id -> requests held for it right now
+        self.on_decided: list[Callable[[Approval], None]] = []  # called with each approval once decided
         self._sessions: dict[str, tuple["EgressSession", Policy]] = {}
         self._dedupe: dict[tuple, str] = {}
         self._fillers: dict[str, Callable[[list[str], bytearray], dict[str, str]]] = {}  # approval id -> unlock
@@ -324,6 +325,8 @@ class Approvals:
             return approval
         if decision == "never" and approval.kind != "browser_site":
             raise ValueError("never is for a site's signed-in session (browser_site) only")
+        if approval.kind == "sbx_network" and decision not in ("session", "deny"):
+            raise ValueError("an sbx network approval takes session (sbx's Allow) or deny (its Dismiss)")
         if decision not in ("deny", "never") and approval.details.get("unlock"):
             if password is None:
                 raise ValueError(f"approving this unlocks {', '.join(approval.details['unlock'])} in fnox: "
@@ -347,6 +350,11 @@ class Approvals:
         fut = self._waiters.pop(approval_id, None)
         if fut is not None and not fut.done():
             fut.set_result(decision)
+        for callback in self.on_decided:
+            try:
+                callback(approval)
+            except Exception:  # noqa: BLE001
+                logger.exception("an on_decided callback failed")
         return approval
 
     def _grant(self, approval: Approval, *, persist: bool, once: bool = False) -> None:
@@ -392,6 +400,8 @@ class Approvals:
             raise KeyError(approval_id)
         if approval.status not in GRANTED and not (approval.kind == "browser_site" and approval.status == "never"):
             raise ValueError(f"approval {approval_id} is {approval.status}, not granted")
+        if approval.kind == "sbx_network":
+            raise ValueError("what sbx allowed is sbx's rule: remove it with `sbx policy rm network`")
         was, d = approval.status, approval.details
         approval.status, approval.decided_by, approval.decided = "revoked", by, time.time()
         for _, policy in self._sessions.values():
@@ -524,7 +534,8 @@ class Approvals:
         payload = {"type": "approval.requested", "approval": approval.public()}
         if self.answer_url:
             payload["answer"] = {"url": f"{self.answer_url.rstrip('/')}/v1/approvals/{approval.id}",
-                                 "decisions": list(DECISIONS)}
+                                 "decisions": approval.details["decisions"] if approval.kind == "sbx_network"
+                                 else list(DECISIONS)}
         body = json.dumps(payload).encode()
         asyncio.get_running_loop().create_task(self._post(body))
 

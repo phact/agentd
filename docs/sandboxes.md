@@ -92,6 +92,37 @@ agentd refuses any share (workspace or mount) that would expose its own sockets 
 
 **Other mounts without a new executor:** `await executor.restart(mounts=..., writable_mounts=...)` stops the sandbox and changes what the next one shares (omitted ones stay). The executor, its served ports and its tools are kept; the next call boots the new sandbox.
 
+## Docker Sandboxes (sbx)
+
+`SbxExecutor` runs the same sandbox in a [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) microVM, for places where sbx is the sanctioned way to run agents. It is never picked automatically: pass it, or set `AGENTD_SANDBOX=sbx` (and `AGENTD_SBX_PROFILE` for a profile).
+
+```bash
+agentd-sandbox sbx setup            # builds the template (asks first; --dry-run shows the plan)
+agentd-sandbox sbx status           # sbx, its profiles, the template and its harness CLIs
+```
+
+```python
+from agentd import SbxExecutor
+
+client = patch_openai_with_ptc(OpenAI(), cwd="~/work/ws", executor=SbxExecutor(profile="internal-only"))
+```
+
+**Template.** `sbx setup` boots sbx's stock shell image, installs Codex and Claude Code in it (the versions agentd's own image pins), saves it with `sbx template save` as `agentd-agents:<agentd version>` and records it in `~/.agentd/sbx/templates.json`; `SbxExecutor` boots that one unless given `template=`. No Docker is needed. The build downloads from GitHub and claude.ai: `--build-profile P` runs it under an sbx profile that allows them; without one, those hosts are allowed for the temporary build sandbox only. OpenCode and omp are not in the template.
+
+**Profile.** `profile=` is an sbx governance profile (`sbx policy profile ls`), passed to `sbx create --profile`. Without one, sbx's local policy applies.
+
+**What differs from the other backends:**
+
+- **The sandbox has a network: sbx's.** What the profile (or local policy) allows goes out through sbx's proxy; agentd neither adds to it nor filters it. agentd's own egress proxy, fnox secrets and network approvals are libkrun-only (`egress=` is an error here); use the profile and `sbx secret`. Approvals still grant [served ports](#serving-a-sandbox-port), and with `agentd serve` they also carry sbx's own network approvals (below).
+- **What crosses the boundary outside sbx's network policy** is agentd's one channel, the host-held `sbx exec -i` running sandboxd on stdio. It carries commands and their output, MCP tool calls to the host bridge, and model API calls to the host's model proxies (which add the credentials; the sandbox holds none). Nothing else: it reaches only those fixed host targets, not the network.
+- Commands inherit sbx's environment (its proxy settings among it), with agentd's loopback endpoints added to `NO_PROXY`.
+- Shared directories, and agentd's home, must be under your home directory: sbx does not mount `/tmp`.
+- Startup is about 3 s (`sbx create`); later commands take milliseconds. `sbx rm -f` removes the microVM when the sandbox stops. A crashed agentd leaves its sandboxes running: `agentd-sandbox sbx prune` removes them (`agentd serve` does so when it starts).
+
+With `agentd serve`: `"sandbox": {"backend": "sbx", "profile": "internal-only"}` (see [agentd-serve.md](agentd-serve.md)).
+
+**sbx network approvals.** When sbx's policy refuses a connection, sbx keeps a pending approval for it (`sbx policy approval ls`). With `egress.approvals` configured, `agentd serve` follows the sbx daemon's stream of them (the one sbx's TUI reads; nothing is polled) and shows those of its own sandboxes as agentd approvals of kind `sbx_network` (in `/v1/approvals` and the webhook; details: `host`, `sandbox`, `workspace`, sbx's `detail`). Deciding one answers sbx: `session` picks sbx's Allow, `deny` its Dismiss; `once` and `always` are refused, since sbx offers neither. sbx doesn't hold the refused request, so the agent sees a 403 and retries afterwards. What Allow permits and for how long is sbx's rule, not agentd's: it can't be revoked through agentd (`sbx policy rm network`), and one answered in sbx itself closes here as `expired`. That stream is not a documented sbx interface: if an sbx version drops it, agentd logs that and approvals are answered in sbx as before.
+
 ## Several setups in one process
 
 Each setup (one per user, say) gets its own executor, `Egress`, `Approvals`, `Connectors`, browser and tools, all given the same `home=`:

@@ -12,6 +12,7 @@ from agentd.sandbox.executor import (
     SandboxExecutor,
     KrunExecutor,
     DockerExecutor,
+    SbxExecutor,
     default_executor,
 )
 
@@ -41,5 +42,6 @@ __all__ = [
     'SandboxExecutor',
     'KrunExecutor',     # libkrun microVM (preferred)
     'DockerExecutor',   # Docker container, --network none
+    'SbxExecutor',      # Docker Sandboxes (sbx) microVM, network per its sbx policy
     'default_executor',
 ]

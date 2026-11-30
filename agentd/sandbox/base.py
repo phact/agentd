@@ -16,6 +16,7 @@ Backends differ only in how they start that environment and reach sandboxd:
 
   * :class:`~agentd.sandbox.krun.KrunSandbox`    libkrun microVM, vsock
   * :class:`~agentd.sandbox.docker.DockerSandbox` container, ``docker run -i`` stdio
+  * :class:`~agentd.sandbox.sbx.SbxSandbox`       Docker Sandboxes microVM, ``sbx exec -i`` stdio
 
 Shared host directories (the workspace, ``mounts``) appear at the same
 absolute path inside the sandbox as on the host, so paths, and tools that key

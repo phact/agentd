@@ -4,7 +4,8 @@ A ``SandboxSession`` is what PTC's executor (:mod:`agentd.sandbox.executor`)
 and the harnesses (Claude Code, Codex, ...) share, so switching harness keeps
 the same sandbox: files, installed packages and running processes survive.
 The sandbox is a libkrun microVM (``backend="krun"``) or a Docker container
-(``backend="docker"``); everything else is identical.
+(``backend="docker"``) or a Docker Sandboxes microVM (``backend="sbx"``);
+everything else is identical.
 
 It boots lazily with:
   * the workspace (and PTC's skills dir if outside it) at their host paths,
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from dataclasses import dataclass, field
 from typing import Any
 from pathlib import Path
@@ -29,9 +31,10 @@ from agentd.model_proxy import (Credentials, ModelProxy, ModelUpstream, default_
 from agentd.sandbox.base import DEFAULT_HOME, Endpoint, Sandbox
 from agentd.sandbox.docker import DEFAULT_IMAGE, DockerSandbox
 from agentd.sandbox.krun import KrunSandbox
+from agentd.sandbox.sbx import SbxSandbox
 
 DEFAULT_ROOTFS = Path(os.environ.get("AGENTD_ROOTFS", DEFAULT_HOME / "rootfs" / "agents"))
-BACKENDS = ("krun", "docker")
+BACKENDS = ("krun", "docker", "sbx")
 SANDBOX_USER = "agent"
 SANDBOX_HOME = f"/home/{SANDBOX_USER}"
 SANDBOX_BRIDGE_SOCKET = "/run/agentd/bridge.sock"
@@ -62,6 +65,8 @@ class SandboxSession:
     rootfs: Path = DEFAULT_ROOTFS  # krun: base image directory (on the Colima VM's disk with colima)
     image: str = DEFAULT_IMAGE      # docker: image name
     colima: str | None = None       # krun: run inside this Colima profile's VM
+    sbx_profile: str | None = None  # sbx: governance profile (None: sbx's local policy)
+    sbx_template: str | None = None  # sbx: template with the harness CLIs (agentd-sandbox sbx setup)
     user: str = SANDBOX_USER
     cpus: int = 2
     mem_mib: int = 2048
@@ -103,6 +108,7 @@ class SandboxSession:
         self._upstreams: dict[ModelUpstream, str] = {}
         self._egress = None
         self._upstream_lock = asyncio.Lock()
+        self.started_at: float | None = None  # time.monotonic() when the sandbox came up
 
     async def start(self) -> "SandboxSession":
         if self.sandbox is not None:
@@ -153,8 +159,11 @@ class SandboxSession:
         egress_extra: dict[str, Any] = {}
         if self.egress is not None:
             if self.backend != "krun":
-                raise ValueError("egress (network access) is only available with libkrun sandboxes; "
-                                 "Docker sandboxes have no network")
+                raise ValueError(
+                    "egress (agentd's network proxy, fnox secrets and network approvals) is only available "
+                    "with libkrun sandboxes; " + (
+                        "an sbx sandbox's network is governed by its sbx policy profile (and `sbx secret`)"
+                        if self.backend == "sbx" else "Docker sandboxes have no network"))
             from agentd.egress import EgressSession
 
             self._egress = EgressSession(self.egress, self.workspace, run_dir / f"{self.tag}-egress.sock",
@@ -182,6 +191,9 @@ class SandboxSession:
         )
         if self.backend == "krun":
             sandbox: Sandbox = KrunSandbox(rootfs=self.rootfs, colima=self.colima, **egress_extra, **common)
+        elif self.backend == "sbx":
+            sandbox = SbxSandbox(profile=self.sbx_profile, template=self.sbx_template,
+                                 no_proxy=tuple(TLS_HOSTS), **common)
         else:
             sandbox = DockerSandbox(image=self.image, **common)
         try:
@@ -200,6 +212,7 @@ class SandboxSession:
                 self._egress = None
             raise
         self.sandbox = sandbox
+        self.started_at = time.monotonic()
         return self
 
     async def model_upstream(self, upstream: ModelUpstream) -> str:

@@ -15,6 +15,12 @@
                                 "config": {"web_search": "disabled"}}}
 }
 ```
+
+With Docker Sandboxes: ``"sandbox": {"backend": "sbx", "profile": "internal-only",
+"template": "agentd-agents:0.13.0"}`` (``profile``: an sbx governance profile,
+omitted where there are none; ``template``: default, the one ``agentd-sandbox
+sbx setup`` built). ``"max_lifetime": 172800`` stops every sandbox 48 hours
+after it booted (default: no limit).
 """
 from __future__ import annotations
 
@@ -28,7 +34,7 @@ from typing import Any
 from agentd.sandbox.base import DEFAULT_HOME, protected_host_paths
 
 HARNESSES = ("claude-code", "codex", "opencode", "omp")
-BACKENDS = ("auto", "krun", "krun-colima", "docker")
+BACKENDS = ("auto", "krun", "krun-colima", "docker", "sbx")
 
 
 def _claude_projects() -> Path:
@@ -42,6 +48,10 @@ class ServeConfig:
     identity_header: str = "X-P2claw-Peer"
     workspace_roots: list[Path] = field(default_factory=lambda: [DEFAULT_HOME / "workspaces"])
     idle_timeout: float = 600.0
+    # Seconds after which a sandbox is stopped, counted from its boot, even
+    # mid-turn (the turn fails; the next one boots a fresh sandbox and resumes
+    # from the transcript). None: no limit.
+    max_lifetime: float | None = None
     drivers: list[str] = field(default_factory=list)
     default_harness: str = "claude-code"
     sandbox: dict[str, Any] = field(default_factory=dict)
@@ -70,6 +80,15 @@ class ServeConfig:
         backend = self.sandbox.get("backend", "auto")
         if backend not in BACKENDS:
             raise ValueError(f"sandbox.backend must be one of {BACKENDS}, not {backend!r}")
+        if self.max_lifetime is not None and self.max_lifetime <= 0:
+            raise ValueError(f"max_lifetime must be a positive number of seconds (or null), not {self.max_lifetime}")
+        if backend == "sbx":
+            extra = sorted(set(self.egress or {}) - {"approvals"})
+            if extra:
+                raise ValueError(
+                    f"egress settings {extra} don't apply to sbx sandboxes: their network is governed by the "
+                    "sbx policy profile (sandbox.profile) and `sbx secret`; only egress.approvals (for served "
+                    "ports) may be set")
         protected = protected_host_paths() + [self.dir.resolve()]
         for root in self.workspace_roots:
             for p in protected:
@@ -134,6 +153,11 @@ class ServeConfig:
                 return None
             backend = os.environ.get("AGENTD_SANDBOX") or (
                 "krun" if ex.krun_available() else "krun-colima" if ex.colima_available() else "docker")
+        if backend == "sbx":
+            from agentd.sandbox import sbx
+
+            template = image or self.sandbox.get("template") or sbx.default_template()
+            return SimpleNamespace(backend="sbx", sbx_template=sbx.full_template_name(template) if template else None)
         if backend == "docker":
             name = f"agentd-sandbox-{image}" if image and "/" not in image and ":" not in image else image
             return SimpleNamespace(backend="docker", image=name or ex.DEFAULT_IMAGE)
@@ -176,8 +200,13 @@ class ServeConfig:
         image = image or opts.pop("image", None)
         opts.pop("image", None)
         profile = opts.pop("colima_profile", True)
+        sbx_profile, sbx_template = opts.pop("profile", None), opts.pop("template", None)
         common = {k: opts[k] for k in ("cpus", "mem_mib", "timeout", "mounts", "env") if k in opts}
         common["transcripts_dir"] = self.transcripts_root
+        if backend == "sbx":
+            # Its network is sbx's; approvals still grant served ports.
+            return ex.SbxExecutor(profile=sbx_profile, template=image or sbx_template,
+                                  approvals=getattr(egress, "approvals", None), **common)
         if egress is not None:
             common["egress"] = egress
         if backend == "auto":

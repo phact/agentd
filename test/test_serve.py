@@ -536,6 +536,38 @@ def test_idle_sandboxes_stop(env):
     run(make, scenario)
 
 
+def test_sandbox_past_max_lifetime_is_recycled_mid_turn(env):
+    harness, _, make = env
+
+    async def scenario(server, local, peer, other, anon):
+        from types import SimpleNamespace
+
+        harness.gate = asyncio.Event()  # the turn stays busy
+        _, bg = await peer.call("POST", "/v1/responses", json={"input": "long", "background": True})
+        entry = next(iter(server.pool.entries.values()))
+        entry.executor.session = SimpleNamespace(started_at=time.monotonic() - 3599)
+        limit, server.config.max_lifetime = server.config.max_lifetime, None
+        entry.executor.session.started_at -= 10 ** 6
+        await server.pool.reap_once()
+        assert entry.running, "no limit unless one is set"
+        entry.executor.session.started_at += 10 ** 6
+        server.config.max_lifetime = limit
+        await server.pool.reap_once()
+        assert entry.running and entry.active, "not at its limit yet"
+        entry.executor.session.started_at -= 2
+        await server.pool.reap_once()
+        assert not entry.running and entry.executor.stops == 1 and harness.closed == 1
+        _, r = await peer.call("GET", f"/v1/responses/{bg['id']}")
+        assert r["status"] == "failed" and r["error"]["code"] == "sandbox_recycled"
+        assert "1 h limit" in r["error"]["message"]
+        harness.gate = None
+        status, again = await peer.call("POST", "/v1/responses",
+                                        json={"input": "again", "session_id": bg["agentd"]["session"]})
+        assert status == 200 and again["status"] == "completed" and entry.running, "the next turn boots a fresh one"
+
+    run(make, scenario, max_lifetime=3600)
+
+
 # --------------------------------------------------------------------------- #
 # Schedules
 # --------------------------------------------------------------------------- #

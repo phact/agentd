@@ -1,7 +1,7 @@
 """PTC executors backed by a sandbox session.
 
-:class:`KrunExecutor` (libkrun microVM) and :class:`DockerExecutor` (Docker
-container) are the same executor over different backends: one sandbox per
+:class:`KrunExecutor` (libkrun microVM), :class:`DockerExecutor` (Docker
+container) and :class:`SbxExecutor` (Docker Sandboxes microVM) are the same executor over different backends: one sandbox per
 executor (a :class:`~agentd.sandbox.session.SandboxSession`), booted on
 first use and kept, so files, installed packages and background
 processes persist between calls. Bash and Python run in one persistent shell
@@ -10,7 +10,7 @@ over too (Python sees the shell's cwd and exported env). The first call's
 ``cwd`` becomes the workspace, shared at the same absolute path inside the
 sandbox, so host paths work unchanged.
 
-The sandbox has no network. The skills CLI reaches the MCP bridge through a
+The sandbox has no network (with sbx: what its sbx policy allows). The skills CLI reaches the MCP bridge through a
 sandbox-side socket tunneled to the host bridge socket that PTC starts at
 :attr:`bridge_socket_path`. Execs get only an explicit environment; nothing
 from the host's ``os.environ`` leaks in. Harnesses (``agentd.harness``) run in
@@ -34,7 +34,7 @@ from agentd.sandbox.mux import MAX_FRAME
 from agentd.sandbox.ports import Ports
 from agentd.sandbox.session import DEFAULT_ROOTFS, SANDBOX_USER, SandboxSession
 
-__all__ = ["SandboxExecutor", "KrunExecutor", "DockerExecutor", "default_executor", "read_only_mounts",
+__all__ = ["SandboxExecutor", "KrunExecutor", "DockerExecutor", "SbxExecutor", "default_executor", "read_only_mounts",
            "share_mounts", "DEFAULT_ROOTFS"]
 
 Mounts = "list[str | Path] | dict[str | Path, str] | None"
@@ -94,6 +94,8 @@ class SandboxExecutor:
         home: Path | str | None = None,
         tools: Any = None,
         models: bool = True,
+        sbx_profile: str | None = None,
+        sbx_template: str | None = None,
     ):
         """``transcripts_dir``: root for harness transcript stores (default
         ``<home>/transcripts``). ``sync_transcripts``: also copy them to
@@ -113,6 +115,8 @@ class SandboxExecutor:
         self.rootfs = Path(rootfs) if not colima else rootfs
         self.image = image
         self.colima = colima
+        self.sbx_profile = sbx_profile
+        self.sbx_template = sbx_template
         self.timeout = timeout
         self.user = user
         self.cpus = cpus
@@ -324,6 +328,8 @@ class SandboxExecutor:
                     rootfs=self.rootfs,
                     image=self.image,
                     colima=self.colima,
+                    sbx_profile=self.sbx_profile,
+                    sbx_template=self.sbx_template,
                     user=self.user,
                     cpus=self.cpus,
                     mem_mib=self.mem_mib,
@@ -413,6 +419,46 @@ class DockerExecutor(SandboxExecutor):
         super().__init__(image=image, **kwargs)
 
 
+class SbxExecutor(SandboxExecutor):
+    """Sandbox executor on a Docker Sandboxes (``sbx``) microVM.
+
+    ``profile``: the sbx governance profile the sandbox runs under (None: sbx's
+    local policy). ``template``: the sbx template to boot (default: the one
+    ``agentd-sandbox sbx setup`` built, which has the harness CLIs). The
+    sandbox's network is whatever that policy allows; ``egress=`` is refused.
+    Shared directories and ``home`` must be under the home directory (sbx does
+    not mount ``/tmp``). ``approvals`` still grants :meth:`serve`."""
+
+    backend = "sbx"
+
+    def __init__(self, *, profile: str | None = None, template: str | None = None, **kwargs):
+        from agentd.sandbox import sbx
+
+        if kwargs.get("egress") is not None:
+            raise ValueError("egress is libkrun-only; an sbx sandbox's network is governed by its sbx policy profile")
+        home = kwargs.get("home")
+        template = template or sbx.default_template(use_home(home) if home is not None else None)
+        super().__init__(sbx_profile=profile, sbx_template=sbx.full_template_name(template) if template else None,
+                         **kwargs)
+
+
+def sbx_available(profile: str | None = None, template: str | None = None) -> bool:
+    """sbx is installed, and ``profile`` and ``template`` (when given) exist."""
+    from agentd.sandbox import sbx
+
+    if shutil.which("sbx") is None:
+        return False
+    try:
+        if profile is not None and profile not in sbx.list_profiles():
+            return False
+        if template is not None and sbx.full_template_name(template) not in sbx.list_templates():
+            return False
+        sbx.list_sandboxes()  # the daemon answers
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
 def krun_available(rootfs: Path | str = DEFAULT_ROOTFS) -> bool:
     """Native libkrun: the signed launcher and a local base image exist."""
     return DEFAULT_LAUNCHER.exists() and (Path(rootfs) / "usr").is_dir()
@@ -440,7 +486,8 @@ def colima_available(profile: str | None = None) -> bool:
 def default_executor() -> SandboxExecutor:
     """The best sandbox that is already set up: native libkrun, libkrun in
     Colima, then Docker. ``AGENTD_SANDBOX`` = ``krun`` | ``krun-colima`` |
-    ``docker`` forces one. Nothing is set up implicitly."""
+    ``docker`` | ``sbx`` forces one (sbx is never picked automatically; its
+    profile comes from ``AGENTD_SBX_PROFILE``). Nothing is set up implicitly."""
     choice = os.environ.get("AGENTD_SANDBOX")
     if choice == "krun":
         return KrunExecutor()
@@ -448,8 +495,10 @@ def default_executor() -> SandboxExecutor:
         return KrunExecutor(colima=True)
     if choice == "docker":
         return DockerExecutor()
+    if choice == "sbx":
+        return SbxExecutor(profile=os.environ.get("AGENTD_SBX_PROFILE") or None)
     if choice:
-        raise ValueError(f"AGENTD_SANDBOX must be krun, krun-colima or docker, not {choice!r}")
+        raise ValueError(f"AGENTD_SANDBOX must be krun, krun-colima, docker or sbx, not {choice!r}")
     if krun_available():
         return KrunExecutor()
     if colima_available():
@@ -463,6 +512,7 @@ def default_executor() -> SandboxExecutor:
         "  libkrun in Colima (macOS, M3+): agentd-sandbox colima setup\n"
         "  Docker: python -m agentd.sandbox.rootfs build agentd/sandbox/images/agents agents "
         "(builds the agentd-sandbox-agents image too)\n"
-        "or pass executor=KrunExecutor(...) / DockerExecutor(...) explicitly."
+        "  Docker Sandboxes (sbx): agentd-sandbox sbx setup, then AGENTD_SANDBOX=sbx\n"
+        "or pass executor=KrunExecutor(...) / DockerExecutor(...) / SbxExecutor(...) explicitly."
     )
 

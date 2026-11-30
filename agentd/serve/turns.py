@@ -32,6 +32,7 @@ class Turn:
         self._changed = asyncio.Condition()
         self.task: asyncio.Task | None = None
         self.finished_at: float | None = None
+        self.cancel_error: tuple[str, str] | None = None  # (code, message) when cancelled by the server
 
     @property
     def snapshot(self) -> dict[str, Any] | None:
@@ -76,8 +77,11 @@ class Turn:
             if ended and i >= len(self.events):
                 return
 
-    def cancel(self) -> None:
+    def cancel(self, code: str | None = None, message: str | None = None) -> None:
+        """Cancel the turn. With ``code`` and ``message`` it ends as failed with that error."""
         if self.task and not self.task.done():
+            if code and self.cancel_error is None:
+                self.cancel_error = (code, message or code)
             self.task.cancel()
 
 
@@ -113,7 +117,10 @@ class Turns:
                         if turn.response_id and turn.response_id not in self.by_response:
                             self.by_response[turn.response_id] = turn
             except asyncio.CancelledError:
-                await turn._add(_ended_event(turn, "cancelled", "cancelled", "the turn was cancelled"))
+                if turn.cancel_error:
+                    await turn._add(_ended_event(turn, "failed", *turn.cancel_error))
+                else:
+                    await turn._add(_ended_event(turn, "cancelled", "cancelled", "the turn was cancelled"))
             except Exception as e:
                 logger.exception("agentd serve: turn failed")
                 await turn._add(_ended_event(turn, "failed", "server_error", f"{type(e).__name__}: {e}"))

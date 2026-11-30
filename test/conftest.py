@@ -41,21 +41,23 @@ def _keep_test_state_out_of_real_dirs(monkeypatch, _test_state_root):
 
 
 def _live_backends():
-    from agentd.sandbox.executor import docker_available, krun_available
-
-    from agentd.sandbox.executor import colima_available
+    from agentd.sandbox import sbx
+    from agentd.sandbox.executor import colima_available, docker_available, krun_available, sbx_available
 
     return [b for b, ok in (("krun", krun_available()), ("krun-colima", colima_available()),
-                            ("docker", docker_available())) if ok]
+                            ("docker", docker_available()),
+                            ("sbx", sbx.default_template() is not None and sbx_available())) if ok]
 
 
-@pytest.fixture(params=["krun", "krun-colima", "docker"])
+@pytest.fixture(params=["krun", "krun-colima", "docker", "sbx"])
 def live_executor(request):
     """Executor factory per backend for live tests (workspaces under ~/.agentd/tmp)."""
-    from agentd.sandbox.executor import DockerExecutor, KrunExecutor
+    from agentd.sandbox.executor import DockerExecutor, KrunExecutor, SbxExecutor
 
     if request.param not in _live_backends():
         pytest.skip(f"{request.param} sandbox not set up")
+    if request.param == "sbx":
+        return SbxExecutor
     if request.param == "krun-colima":
         return lambda **kw: KrunExecutor(colima=True, **kw)
     return KrunExecutor if request.param == "krun" else DockerExecutor
