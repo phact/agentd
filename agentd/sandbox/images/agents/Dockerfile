@@ -38,6 +38,8 @@ RUN case "$(uname -m)" in aarch64) a=arm64 ;; x86_64) a=x64 ;; *) echo "unsuppor
  && install -m 755 /tmp/package/bin/opencode /usr/local/bin/opencode && rm -rf /tmp/package \
  && opencode --version
 USER agent
-RUN curl -fsSL https://claude.ai/install.sh | bash && /home/agent/.local/bin/claude --version
+# Claude Code, pinned: a newer model needs a newer one (raise this and rebuild; the layer is cached otherwise).
+ARG CLAUDE_CODE_VERSION=2.1.321
+RUN curl -fsSL https://claude.ai/install.sh | bash -s "${CLAUDE_CODE_VERSION}" && /home/agent/.local/bin/claude --version
 USER root
 RUN ln -sf /home/agent/.local/bin/claude /usr/local/bin/claude
